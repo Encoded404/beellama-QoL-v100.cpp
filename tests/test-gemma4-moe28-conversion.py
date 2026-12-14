@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "gguf-py"))
 
 import gguf
+from conversion import get_model_class
 from conversion.gemma import Gemma4Moe28Model, Gemma4Model
 
 N_EMBD = 8
@@ -98,6 +99,13 @@ def test_weight_scale_falls_back_to_expert_count() -> None:
 
     arch = gguf.MODEL_ARCH_NAMES[model.model_arch]
     assert metadata(model)[f"{arch}.expert_weights_scale"] == float(N_EXPERT)
+
+
+def test_hf_architecture_resolves_through_the_converter_entry_point() -> None:
+    # @ModelBase.register alone is not enough: get_model_class dispatches through
+    # TEXT_MODEL_MAP first and raises NotImplementedError without ever consulting the
+    # registry, so a mapping gap makes the class unreachable for every conversion
+    assert get_model_class("Gemma4Moe28ForCausalLM") is Gemma4Moe28Model
 
 
 def test_experts_are_stacked_in_order_and_only_on_the_last_one() -> None:
