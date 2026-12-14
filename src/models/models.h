@@ -891,6 +891,19 @@ struct llama_model_gemma4 : public llama_model_base {
 };
 
 
+// Gemma 4 with its dense FFN replaced by a routed expert bank: the text stack is the
+// gemma4 stack, and only the FFN differs - experts partition the dense intermediate
+// width instead of running beside it, so there is no shared-expert MLP and k is a fixed
+// per-layer constant from the file.
+struct llama_model_gemma4_moe28 : public llama_model_gemma4 {
+    llama_model_gemma4_moe28(const struct llama_model_params & params) : llama_model_gemma4(params) {}
+    // reuse load_arch_hparams, load_arch_tensors and graph from llama_model_gemma4:
+    // both select the FFN flavor from model.arch
+
+    using graph = llama_model_gemma4::graph;
+};
+
+
 struct llama_model_gemma4_assistant : public llama_model_base {
     llama_model_gemma4_assistant(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

@@ -123,6 +123,15 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-upstream-merge-keepers-static.py)
     set_property(TEST test-upstream-merge-keepers-static PROPERTY LABELS main)
 
+    # tiny synthetic models written with numpy only; compares gemma4-moe28 against the
+    # dense FFN it is equivalent to, so it needs no checkpoint
+    add_test(
+        NAME test-gemma4-moe28-parity
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-gemma4-moe28-parity.py
+                --perplexity $<TARGET_FILE:llama-perplexity>)
+    set_property(TEST test-gemma4-moe28-parity PROPERTY LABELS main)
+
     foreach(meta_static_test IN ITEMS
             meta-context-headroom
             meta-gqa-split

@@ -1,6 +1,19 @@
 #include "models.h"
 #include "llama-impl.h"
 
+// This file serves two architectures of the Gemma 4 family:
+//
+//   gemma4        the dense FFN model, optionally carrying the family's *parallel* MoE
+//                 block next to the dense MLP (detected by the presence of
+//                 ffn_gate_inp, exactly as before).
+//   gemma4-moe28  a routed expert bank that *replaces* the dense FFN: the experts
+//                 partition the dense intermediate width, there is no shared expert,
+//                 and k is a fixed per-layer constant taken from the file.
+//
+// The attention stack, RoPE, SWA pattern, per-layer embeddings and logit softcapping
+// are shared. Only the FFN flavor differs, and it is selected from model.arch in the
+// two places that need to know: load_arch_tensors and the graph's FFN block.
+
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
@@ -19,6 +32,20 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_SWA,    hparams.n_embd_head_k_swa);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,  hparams.n_embd_head_v_swa);
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
+
+    // gemma4-moe28 renormalises the selected experts and then scales the mixture by a
+    // magnitude constant, and two conventions are defensible: C = n_expert (the routed
+    // sum stays on the dense scale) or C = k per layer (the honest partial sum). They
+    // differ by n_expert / k, and nothing in the weights reveals which one was used, so
+    // require the file to state it instead of guessing.
+    if (arch == LLM_ARCH_GEMMA4_MOE28) {
+        ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+
+        if (!(hparams.expert_weights_scale > 0.0f)) {
+            throw std::runtime_error(
+                    "gemma4-moe28 requires expert_weights_scale (the routed mixture scale C)");
+        }
+    }
 
     // when non_causal is set, the model will use bidirectional attention on SWA layers only, while dense layers will remain causal
     // ref: use_bidirectional_attention == "vision" in HF config
@@ -100,36 +127,70 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
         // handle use_double_wide_mlp
         int64_t n_ff_cur = hparams.n_ff(i);
 
+        // gemma4-moe28 replaces the dense FFN, so its files carry no dense weights.
+        // Their presence is a conversion error, not an alternative layout (checked below).
+        const bool replace_ffn = arch == LLM_ARCH_GEMMA4_MOE28;
+
         // for expert layers, we use normal FFN as shared expert (same as python code)
         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
-        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff_cur}, 0);
-        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff_cur}, 0);
-        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_cur, n_embd}, 0);
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff_cur}, replace_ffn ? TENSOR_NOT_REQUIRED : 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff_cur}, replace_ffn ? TENSOR_NOT_REQUIRED : 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff_cur, n_embd},   replace_ffn ? TENSOR_NOT_REQUIRED : 0);
         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
 
-        // MoE router
-        layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
-        bool has_expert = layer.ffn_gate_inp != nullptr;
-
-        // norm
-        if (has_expert) {
-            layer.ffn_gate_inp_s = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "scale", i), {n_embd}, 0);
-
-            layer.ffn_pre_norm_2  = create_tensor(tn(LLM_TENSOR_FFN_PRE_NORM_2,  "weight", i), {n_embd}, 0);
-            layer.ffn_post_norm_1 = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_1, "weight", i), {n_embd}, 0);
-            layer.ffn_post_norm_2 = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_2, "weight", i), {n_embd}, 0);
-
-            // MoE FFN
-            layer.ffn_gate_up_exps  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS,  "weight", i), {n_embd, n_ff_exp * 2, n_expert}, TENSOR_NOT_REQUIRED);
-
-            if (layer.ffn_gate_up_exps == nullptr) {
-                layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
-                layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+        if (replace_ffn) {
+            if (layer.ffn_gate || layer.ffn_up || layer.ffn_down) {
+                throw std::runtime_error(
+                        "gemma4-moe28 must not carry dense FFN weights (ffn_gate / ffn_up / ffn_down)");
             }
 
-            layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+            const int64_t n_ff_exp_cur = (int64_t) hparams.n_ff_exp(i);
+            if (n_ff_exp_cur <= 0) {
+                throw std::runtime_error("gemma4-moe28 requires a non-zero expert_feed_forward_length");
+            }
 
-            // per-expert scale will be loaded as down_exps_s at the end of the current switch case
+            // the bank partitions the dense width, so a mismatch is legal only as a
+            // zero-padded conversion and is worth reporting
+            if (i == 0 && n_ff_cur > 0 && n_expert * n_ff_exp_cur != n_ff_cur) {
+                LLAMA_LOG_INFO("%s: expert bank %d x %d does not fill the dense FFN width %d; "
+                               "expecting zero-padded expert rows\n",
+                        __func__, (int) n_expert, (int) n_ff_exp_cur, (int) n_ff_cur);
+            }
+
+            // router: [out, in] = [n_expert, n_embd], i.e. no transpose on export
+            layer.ffn_gate_inp   = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
+            // a converter may omit an all-zero router bias
+            layer.ffn_gate_inp_b = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
+
+            // experts partition the dense intermediate width, stored as [in, out, expert]
+            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp_cur, n_expert}, 0);
+            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp_cur, n_expert}, 0);
+            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp_cur, n_embd, n_expert}, 0);
+        } else {
+            // MoE router
+            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+            bool has_expert = layer.ffn_gate_inp != nullptr;
+
+            // norm
+            if (has_expert) {
+                layer.ffn_gate_inp_s = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "scale", i), {n_embd}, 0);
+
+                layer.ffn_pre_norm_2  = create_tensor(tn(LLM_TENSOR_FFN_PRE_NORM_2,  "weight", i), {n_embd}, 0);
+                layer.ffn_post_norm_1 = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_1, "weight", i), {n_embd}, 0);
+                layer.ffn_post_norm_2 = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM_2, "weight", i), {n_embd}, 0);
+
+                // MoE FFN
+                layer.ffn_gate_up_exps  = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS,  "weight", i), {n_embd, n_ff_exp * 2, n_expert}, TENSOR_NOT_REQUIRED);
+
+                if (layer.ffn_gate_up_exps == nullptr) {
+                    layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                    layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+                }
+
+                layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+
+                // per-expert scale will be loaded as down_exps_s at the end of the current switch case
+            }
         }
 
         // per-layer embeddings
@@ -288,7 +349,33 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
         // feed-forward network
         const bool is_moe_layer = model.layers[il].ffn_gate_inp != nullptr;
-        if (is_moe_layer) {
+        if (model.arch == LLM_ARCH_GEMMA4_MOE28) {
+            // The routed bank replaces the dense FFN: it takes the same ffn_norm input and
+            // feeds the shared ffn_post_norm, with no shared-expert MLP beside it.
+            cur = build_norm(attn_out,
+                    model.layers[il].ffn_norm, nullptr,
+                    LLM_NORM_RMS, il);
+            cb(cur, "ffn_norm", il);
+
+            // softmax over all experts -> top k_layer -> renormalise -> C, with the router
+            // bias applied before the softmax; k comes from the file, per layer
+            cur = build_moe_ffn(cur,
+                    model.layers[il].ffn_gate_inp,
+                    model.layers[il].ffn_gate_inp_b,
+                    model.layers[il].ffn_up_exps,
+                    nullptr,
+                    model.layers[il].ffn_gate_exps,
+                    nullptr,
+                    model.layers[il].ffn_down_exps,
+                    nullptr,
+                    nullptr, // no selection bias
+                    n_expert, (int64_t) hparams.n_expert_used(il),
+                    LLM_FFN_GELU, true,
+                    hparams.expert_weights_scale,
+                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                    il);
+            cb(cur, "ffn_moe_out", il);
+        } else if (is_moe_layer) {
             // MLP (shared exp)
             ggml_tensor * cur_mlp = build_norm(attn_out,
                     model.layers[il].ffn_norm, nullptr,

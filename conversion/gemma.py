@@ -810,6 +810,156 @@ class Gemma4Model(Gemma3Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("Gemma4Moe28ForCausalLM")
+class Gemma4Moe28Model(Gemma4Model):
+    """
+    Gemma 4 whose FFN is a routed expert bank rather than a dense MLP.
+
+    The checkpoint is the model after the FFN replacement: every text layer carries a
+    linear router (`mlp.router.gate.weight`, optional `mlp.router.router_bias`) and one
+    gated MLP per expert (`mlp.experts.<e>.gate_proj`, `.up_proj`, `.down_proj`). The
+    experts partition the dense intermediate width - the bank stands in for the dense
+    MLP instead of being added next to it - so the router output is renormalised over
+    the selected k and scaled by one magnitude constant, and k is fixed per layer.
+
+    Routing metadata is read from config.json:
+
+        layer_top_k     int or list, the k used per layer
+                        (falls back to num_experts_per_tok)
+        weight_scale    float, the magnitude C applied to the renormalised mixture
+                        (falls back to num_experts, the convention that keeps the routed
+                        sum on the dense scale; C = k per layer is the other one and
+                        differs from it by num_experts / k)
+
+    Attention, the sliding/full layer pattern, RoPE, per-layer embeddings, the tied LM
+    head, logit softcapping and the tokenizer are the gemma4 conversion, unchanged.
+    """
+
+    model_arch = gguf.MODEL_ARCH.GEMMA4_MOE28
+
+    _EXPERT_RE = re.compile(
+        r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight")
+    _DENSE_FFN_RE = re.compile(
+        r"model\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight")
+    _PROJ_KEY = {
+        "gate_proj": gguf.MODEL_TENSOR.FFN_GATE_EXP,
+        "up_proj":   gguf.MODEL_TENSOR.FFN_UP_EXP,
+        "down_proj": gguf.MODEL_TENSOR.FFN_DOWN_EXP,
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # (layer, proj) -> expert index -> per-expert tensor, stacked once complete
+        self._bank_parts: dict[tuple[int, str], dict[int, Tensor]] = {}
+
+    def _n_expert(self) -> int:
+        n_expert = self.find_hparam(["num_experts", "num_local_experts", "moe_num_experts"], optional=True)
+        if not n_expert:
+            raise ValueError("config.json declares no expert count (num_experts)")
+        return int(n_expert)
+
+    def _top_k(self) -> list[int]:
+        top_k = self.hparams.get("layer_top_k")
+        if top_k is None:
+            top_k = self.find_hparam(["num_experts_per_tok", "moe_top_k", "expert_used_count"], optional=True)
+        if top_k is None:
+            raise ValueError("config.json declares no k (layer_top_k or num_experts_per_tok)")
+        if isinstance(top_k, int):
+            top_k = [top_k] * self.block_count
+        top_k = [int(k) for k in top_k]
+        if len(top_k) != self.block_count:
+            raise ValueError(f"layer_top_k has {len(top_k)} entries, expected {self.block_count}")
+        return top_k
+
+    def set_gguf_parameters(self):
+        hparams = self.hparams
+
+        # one head dim for sliding and full layers alike; the gemma4 exporter looks for
+        # the full-attention dim in global_head_dim
+        hparams.setdefault("global_head_dim", hparams["head_dim"])
+        # a dense checkpoint shares no KV layers
+        hparams.setdefault("num_kv_shared_layers", 0)
+
+        super().set_gguf_parameters()
+
+        n_expert = self._n_expert()
+        top_k = self._top_k()
+
+        n_ff_exp = self.find_hparam(["expert_intermediate_size", "moe_intermediate_size"], optional=True)
+        if not n_ff_exp:
+            raise ValueError("config.json declares no expert width (expert_intermediate_size)")
+        n_ff_exp = int(n_ff_exp)
+
+        n_ff = hparams.get("intermediate_size")
+        if n_ff and n_expert * n_ff_exp != int(n_ff):
+            logger.warning("%d experts of %d neurons do not fill the dense FFN width %d; "
+                           "expecting the pad rows to be zero", n_expert, n_ff_exp, int(n_ff))
+
+        weight_scale = self.find_hparam(["weight_scale", "routed_scaling_factor", "expert_weights_scale"],
+                                        optional=True)
+        if weight_scale is None:
+            weight_scale = float(n_expert)
+            logger.warning("no weight_scale in config.json; using C = num_experts = %g", weight_scale)
+
+        self.gguf_writer.add_expert_count(n_expert)
+        self.gguf_writer.add_expert_used_count(top_k)
+        self.gguf_writer.add_expert_feed_forward_length(n_ff_exp)
+        self.gguf_writer.add_expert_weights_scale(float(weight_scale))
+
+        logger.info("gemma4-moe28: %d experts of %d neurons, per-layer k %d..%d, weight scale %g",
+                    n_expert, n_ff_exp, min(top_k), max(top_k), float(weight_scale))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith((".router.scale", ".per_expert_scale")):
+            raise ValueError(f"{name}: gemma4-moe28 has no router input scale and no per-expert scale; "
+                             "the expert bank replaces the dense FFN without either")
+
+        m = self._EXPERT_RE.fullmatch(name)
+        if m is not None:
+            item = self._stack_expert(data_torch, int(m.group(1)), int(m.group(2)), m.group(3))
+            if item is not None:
+                yield item
+            return
+
+        if name.endswith(("mlp.router.router_bias", "mlp.router.bias")):
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_INP, bid, ".bias"), data_torch
+            return
+
+        if self._DENSE_FFN_RE.fullmatch(name) is not None:
+            raise ValueError(f"{name}: the dense FFN must already be replaced by the expert bank; "
+                             "gemma4-moe28 has no ffn_gate, ffn_up or ffn_down tensor")
+
+        if ".mlp." in name and (".experts." in name or ".bank." in name):
+            raise ValueError(f"{name}: unsupported expert tensor name; expected "
+                             "model.layers.<L>.mlp.experts.<e>.{gate_proj,up_proj,down_proj}.weight")
+
+        yield from super().modify_tensors(data_torch, name, bid)
+
+    def _stack_expert(self, data_torch: Tensor, il: int, e: int, proj: str) -> tuple[str, Tensor] | None:
+        """
+        Collect one projection of one expert.
+
+        Returns the stacked bank on the expert that completes the layer, and None before
+        that. Each per-expert tensor keeps the checkpoint's [out, in] order, so stacking
+        gives [n_expert, out, in], which gguf-py writes as {in, out, n_expert}.
+        """
+        n_expert = self._n_expert()
+        if e >= n_expert:
+            raise ValueError(f"layer {il}: expert index {e} out of range for {n_expert} experts")
+
+        parts = self._bank_parts.setdefault((il, proj), {})
+        if e in parts:
+            raise ValueError(f"layer {il} {proj}: expert {e} seen twice")
+        parts[e] = data_torch
+
+        if len(parts) < n_expert:
+            return None
+
+        bank = torch.stack([parts[i] for i in range(n_expert)], dim=0)
+        self._bank_parts.pop((il, proj))
+        return self.format_tensor_name(self._PROJ_KEY[proj], il), bank
+
+
 @ModelBase.register("Gemma4DSparkModel")
 class Gemma4DSparkModel(DFlashModel):
     model_arch = gguf.MODEL_ARCH.DFLASH
