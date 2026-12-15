@@ -5443,7 +5443,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             "  safetensors - json header, raw data, no crc, no 4 GiB limit\n"
             "  npz - numpy archive, store-only with zip64 when over 4 GiB\n"
             "  dir - one raw file per array plus meta.json, for debugging",
-            params.dump_taps_format.empty() ? std::string("safetensors") : params.dump_taps_format),
+            params.dump_taps_format.empty() ? "safetensors" : params.dump_taps_format.c_str()),
         [](common_params & params, const std::string & value) {
             params.dump_taps_format = value;
         }
@@ -5556,7 +5556,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--dump-ffn-norm-dtype"}, "{f32,f16}",
         string_format("dtype for the --dump-ffn-norm arrays (default: %s)\n"
             "  alias for --taps-dtype ffn_norm=...",
-            params.dump_ffn_norm_dtype.empty() ? std::string("f32") : params.dump_ffn_norm_dtype),
+            params.dump_ffn_norm_dtype.empty() ? "f32" : params.dump_ffn_norm_dtype.c_str()),
         [](common_params & params, const std::string & value) {
             params.dump_ffn_norm_dtype = value;
         }
