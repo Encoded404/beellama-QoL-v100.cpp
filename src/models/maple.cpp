@@ -77,7 +77,7 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
         ggml_tensor * inpSA = inpL;
 
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         {
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur, n_embd_head, n_head, n_head_kv, il);
@@ -113,10 +113,10 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
@@ -133,7 +133,7 @@ llama_model_maple::graph::graph(const llama_model & model, const llm_graph_param
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

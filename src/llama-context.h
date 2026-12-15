@@ -103,6 +103,16 @@ struct llama_context {
     uint32_t get_kv_dump_n_embd_k(size_t i) const;
     uint32_t get_kv_dump_n_embd_v(size_t i) const;
 
+    // activation taps - see plans/activation-dump-facility.md
+    void   set_dump_taps(const std::vector<std::pair<enum llama_dump_tap, int32_t>> & taps);
+    void   clear_dump_taps();
+    void   set_dump_budget(size_t max_ctx_bytes);
+    size_t get_dump_ctx_bytes() const;
+    bool   get_dump_tap_n_embd(enum llama_dump_tap tap, int32_t layer, uint32_t * n_embd) const;
+    size_t get_dump_n_tokens() const;
+    size_t get_dump_n_ubatches() const;
+    const float * get_dump_tap_data(enum llama_dump_tap tap, int32_t layer);
+
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
 
@@ -255,14 +265,6 @@ private:
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 
-    // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
-    // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
-
-    // async-copy the K/V rows of every layer selected by cparams.kv_dump_layers
-    // from backend into the host-side kv_dump_k / kv_dump_v buffers
-    void extract_kv_dump(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
-
     // append this ubatch's graph input tokens, embeddings and published nextn
     // hidden to the directory named by LLAMA_DUMP_INP_EMBD, when that is set
     void dump_graph_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
@@ -275,6 +277,25 @@ private:
     // record the basis the K/V in the dump directories are in, so a reader never
     // has to guess whether the cache type transformed them
     void write_dump_basis() const;
+
+    // async-copy every selected tap of this ubatch into its host buffer at
+    // token_offset. One extraction path for all taps. Returns true when at
+    // least one tap produced a full block of rows.
+    bool extract_taps(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+
+    // log, once per reserve, the selected taps the graph did not produce
+    void report_missing_taps();
+
+    // admission check for the tap cost of the reserved graph; runs after
+    // build_graph() and before the scheduler allocates. Logs the actionable
+    // numbers and returns false on overrun.
+    bool check_dump_compute_budget(const llm_graph_result * res, uint32_t n_tokens) const;
+
+    // total bytes the tap segment would take for n_batch rows with the widths
+    // recorded by the last reserve graph
+    size_t dump_host_bytes(size_t n_batch_rows) const;
+
+    void dump_tap_fail(enum llama_dump_tap tap, int32_t il, const char * reason);
 
     //
     // graph
@@ -362,6 +383,23 @@ private:
     // when non-empty (LLAMA_DUMP_ATTN_IO), per-layer Q, attention output and K/V
     // are appended here, one file set per layer and architecture
     std::string attn_io_dump_dir;
+
+    // host buffer views for every enabled activation tap, indexed
+    // [tap][layer]. Each view holds n_batch rows of get_dump_width() floats.
+    // Both dimensions are sized LLAMA_MAX_LAYERS + 1 so the n_layer() slot of
+    // LAYER_INP fits; only the selected entries ever have data.
+    std::array<std::vector<buffer_view<float>>, LLAMA_DUMP_TAP_COUNT> dump_buf;
+
+    // what the last decode()/encode() call captured
+    size_t dump_n_tokens    = 0; // rows written, all ubatches concatenated
+    size_t dump_n_ubatches  = 0; // ubatches the call was split into
+    size_t dump_ctx_bytes   = 0; // tap segment size of the last output_reserve()
+
+    // per-call record of which (tap, layer) produced a full row block
+    std::array<std::vector<uint8_t>, LLAMA_DUMP_TAP_COUNT> dump_done;
+
+    // diagnostics already logged, so a repeatedly short tap is reported once
+    std::array<std::vector<uint8_t>, LLAMA_DUMP_TAP_COUNT> dump_reported;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

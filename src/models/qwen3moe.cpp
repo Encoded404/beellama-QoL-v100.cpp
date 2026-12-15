@@ -86,7 +86,7 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self_attention
         {
@@ -120,18 +120,18 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
                     model.layers[il].wo, model.layers[il].wo_b, model.layers[il].wo_s,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !cparams.dump.full_rows) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // MoE branch
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         ggml_tensor * moe_out =
             build_moe_ffn(cur,
@@ -155,7 +155,7 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;
@@ -168,6 +168,12 @@ llama_model_qwen3moe::graph::graph(const llama_model & model, const llm_graph_pa
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    // Full-row mode kept every prompt row through the last layer's FFN so that
+    // its taps are complete. Only the LM head goes back to the output rows.
+    if (cparams.dump.full_rows && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur, model.output_s);

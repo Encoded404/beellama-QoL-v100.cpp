@@ -1,5 +1,10 @@
 # Distillation-target dump (`--dump-targets`)
 
+> Activation capture (hidden state, K/V rows, per-layer and feed-forward taps) is
+> a separate facility: see [dump-taps.md](dump-taps.md). The targets below are a
+> different data plane (per-position next-token distributions) and are not taps.
+
+
 `llama-embedding-dump` can record, for every position of every document, the
 model's next-token distribution truncated at a nucleus threshold and capped at
 a hard limit. Unlike `--dump-hidden`, this needs only logits, so it works for

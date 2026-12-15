@@ -291,7 +291,7 @@ llama_model_kimi_k3::graph::graph(const llama_model & model, const llm_graph_par
         }
 
         cur = build_norm(cur, layer.attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
@@ -310,7 +310,7 @@ llama_model_kimi_k3::graph::graph(const llama_model & model, const llm_graph_par
                            : prefix_sum;
 
         cur = build_norm(cur, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             ggml_tensor * g = ggml_mul_mat(ctx0, layer.ffn_gate, cur);
@@ -324,7 +324,7 @@ llama_model_kimi_k3::graph::graph(const llama_model & model, const llm_graph_par
 
         prefix_sum = ggml_add(ctx0, prefix_sum, cur);
         prefix_sum = build_cvec(prefix_sum, il);
-        cb(prefix_sum, "l_out", il);
+        cb(prefix_sum, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = prefix_sum;
     }

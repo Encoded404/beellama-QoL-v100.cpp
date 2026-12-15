@@ -88,7 +88,7 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -129,13 +129,13 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   NULL, NULL,
@@ -143,12 +143,12 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
                 model.layers[il].ffn_down, NULL, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_out", il);
+        cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         if (il < (int) n_deepstack_layers) {
             ggml_tensor * ds = ggml_view_2d(ctx0, res->t_inp_embd, n_embd, n_tokens, res->t_inp_embd->nb[1], (il + 1) * n_embd * sizeof(float));

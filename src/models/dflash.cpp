@@ -770,10 +770,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         ggml_tensor * ffn_dynamic = nullptr;
         if (layer.dflash_ffn_conv_proj) {
@@ -804,7 +804,7 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         if (layer.out_scale) {
             cur = ggml_mul(ctx0, cur, layer.out_scale);
         }
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }
@@ -970,7 +970,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         cb(cur, "hc_attn_pre", il);
 
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         cur = build_attention(model, inp_attn, cur, inp_pos, il);
 
@@ -986,7 +986,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         cb(cur, "hc_ffn_pre", il);
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
@@ -1012,7 +1012,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         cb(cur, "ffn_out", il);
 
         inpL = build_hc_post(cur, residual, post, comb, il);
-        cb(inpL, "l_out", il);
+        cb(inpL, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
     }
 
     ggml_tensor * cur = build_hc_head(inpL, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);

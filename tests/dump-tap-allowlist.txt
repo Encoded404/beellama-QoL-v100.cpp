@@ -1,0 +1,7 @@
+# Builders whose tap site is not annotated with a LLAMA_DUMP_TAP_* argument.
+#
+# Empty: every builder that names ffn_norm / ffn_norm_1 / ffn_norm_2 /
+# ffn_norm_exps / attn_norm / ffn_inp / l_out now passes the tap to the
+# 4-argument cb() overload. A new builder that does not fails the coverage test.
+#
+# The list may only shrink.

@@ -194,7 +194,7 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
 
         // Pre-norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // Self-attention
         {
@@ -265,11 +265,11 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // Pre-norm only (no post-attn norm)
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
             // MoE: sigmoid routing + score-correction bias + sum-norm +
@@ -313,7 +313,7 @@ llama_model_laguna::graph::graph(const llama_model & model, const llm_graph_para
         // No post-ffn norm
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

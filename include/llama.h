@@ -342,6 +342,27 @@ extern "C" {
         LLAMA_PROCESS_TYPE_DECODE,
     };
 
+    // One semantic activation kind that a context can capture per layer.
+    // Values are append-only: dumps store the names, never the numbers.
+    // See plans/activation-dump-facility.md and docs/dump-taps.md.
+    enum llama_dump_tap {
+        LLAMA_DUMP_TAP_NONE = -1, // only meaningful as a "no tap" argument
+
+        LLAMA_DUMP_TAP_LAYER_INP = 0, // input of the layer block, before its first norm
+        LLAMA_DUMP_TAP_ATTN_NORM,     // output of the attention norm
+        LLAMA_DUMP_TAP_Q,             // query as attention consumes it
+        LLAMA_DUMP_TAP_K,             // key as the cache stores it
+        LLAMA_DUMP_TAP_V,             // value as the cache stores it
+        LLAMA_DUMP_TAP_ATTN_OUT,      // attention output before the output projection
+        LLAMA_DUMP_TAP_FFN_INP,       // residual entering the feed-forward block
+        LLAMA_DUMP_TAP_FFN_NORM,      // output of the feed-forward norm
+        LLAMA_DUMP_TAP_FFN_NORM_EXPS, // routed branch of a dual-FFN architecture
+        LLAMA_DUMP_TAP_FFN_OUT,       // feed-forward output before the residual add
+        LLAMA_DUMP_TAP_L_OUT,         // layer output after the residual add
+
+        LLAMA_DUMP_TAP_COUNT // array bound, not a valid tap
+    };
+
     struct llama_model_kv_override {
         enum llama_model_kv_override_type tag;
 

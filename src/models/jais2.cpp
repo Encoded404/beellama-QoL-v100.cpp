@@ -76,7 +76,7 @@ llama_model_jais2::graph::graph(const llama_model & model, const llm_graph_param
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
                 LLM_NORM, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // Self-attention with separate Q, K, V projections
         {
@@ -111,14 +111,14 @@ llama_model_jais2::graph::graph(const llama_model & model, const llm_graph_param
 
         // Residual connection
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // Pre-FFN LayerNorm
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm,
                 model.layers[il].ffn_norm_b,
                 LLM_NORM, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // FFN with relu2 activation (ReLU squared) - no gate projection
         // up -> relu2 -> down
@@ -128,12 +128,12 @@ llama_model_jais2::graph::graph(const llama_model & model, const llm_graph_param
                 model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                 NULL,
                 LLM_FFN_RELU_SQR, LLM_FFN_SEQ, il);
-        cb(cur, "ffn_out", il);
+        cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
         // Residual connection
         inpL = ggml_add(ctx0, cur, ffn_inp);
         inpL = build_cvec(inpL, il);
-        cb(inpL, "l_out", il);
+        cb(inpL, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
     }
 
     // Final LayerNorm

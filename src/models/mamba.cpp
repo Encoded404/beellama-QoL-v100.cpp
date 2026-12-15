@@ -98,7 +98,7 @@ llama_model_mamba::graph::graph(const llama_model & model, const llm_graph_param
     for (int il = 0; il < n_layer; ++il) {
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         if (model.arch == LLM_ARCH_MAMBA2) {
             cur = build_mamba2_layer(rs_inp, cur, model, ubatch, il);
@@ -115,7 +115,7 @@ llama_model_mamba::graph::graph(const llama_model & model, const llm_graph_param
         cur = ggml_add(ctx0, cur, inpL);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

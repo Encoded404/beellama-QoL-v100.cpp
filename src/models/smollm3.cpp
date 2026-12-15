@@ -72,7 +72,7 @@ llama_model_smollm3::graph::graph(const llama_model & model, const llm_graph_par
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -107,14 +107,14 @@ llama_model_smollm3::graph::graph(const llama_model & model, const llm_graph_par
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         {
             cur = build_norm(ffn_inp,
                     model.layers[il].ffn_norm, NULL,
                     LLM_NORM_RMS, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
@@ -128,7 +128,7 @@ llama_model_smollm3::graph::graph(const llama_model & model, const llm_graph_par
         cb(cur, "ffn_out", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

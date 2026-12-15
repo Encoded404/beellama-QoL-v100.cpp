@@ -256,7 +256,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * freq_factors = nullptr;
         if (!hparams.is_swa(il)) {
@@ -335,7 +335,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
         // TODO @ngxson : strip unused token right after the last KV layer to speed up prompt processing
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked && !cparams.dump.full_rows) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -355,7 +355,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_norm(attn_out,
                     model.layers[il].ffn_norm, nullptr,
                     LLM_NORM_RMS, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             // softmax over all experts -> top k_layer -> renormalise -> C, with the router
             // bias applied before the softmax; k comes from the file, per layer
@@ -380,7 +380,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * cur_mlp = build_norm(attn_out,
                     model.layers[il].ffn_norm, nullptr,
                     LLM_NORM_RMS, il);
-            cb(cur_mlp, "ffn_norm_1", il);
+            cb(cur_mlp, "ffn_norm_1", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur_mlp = build_ffn(cur_mlp,
                     model.layers[il].ffn_up,   nullptr, model.layers[il].ffn_up_s,
@@ -397,7 +397,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * cur_moe = build_norm(attn_out,
                     model.layers[il].ffn_pre_norm_2, nullptr,
                     LLM_NORM_RMS, il);
-            cb(cur_moe, "ffn_norm_2", il);
+            cb(cur_moe, "ffn_norm_2", il, LLAMA_DUMP_TAP_FFN_NORM_EXPS);
 
             // custom MoE logits calculation (router operates on attn_out, not cur)
             ggml_tensor * tmp = ggml_rms_norm(ctx0, attn_out, hparams.f_norm_rms_eps);
@@ -432,7 +432,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             cur = build_norm(attn_out,
                     model.layers[il].ffn_norm, nullptr,
                     LLM_NORM_RMS, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   nullptr, model.layers[il].ffn_up_s,
@@ -461,7 +461,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
             // TODO @ngxson : improve this
-            if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+            if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked && !cparams.dump.full_rows) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -481,12 +481,19 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         }
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;
     }
     cur = inpL;
+
+    // Full-row mode kept every prompt row so that the last layer's taps are
+    // complete. Reduce to the output rows before the hidden state that the draft
+    // heads consume is published, so a masked nextn request keeps its contract.
+    if (cparams.dump.full_rows && cparams.embeddings_nextn_masked && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     // the last layer's hidden before the final norm: some drafters are trained on
     // this raw form rather than on the LM-head input

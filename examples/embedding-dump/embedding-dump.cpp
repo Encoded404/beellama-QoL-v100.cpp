@@ -7,6 +7,8 @@
 #include "ggml.h"
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn
 
+#include "dump-session.h"      // activation taps: resolve, drain, array naming
+#include "dump-spec.h"          // --taps grammar
 #include "target-probs-codec.h" // target_probs stream codec (no llama dependency)
 #include "target-select.h"      // how many ids to keep (nucleus, min-p, min-ids, extra)
 #include "target-tail.h"        // log-log polynomial shape beyond the last kept id
@@ -1828,14 +1830,109 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    if (!kv_layers.empty()) {
-        try {
-            llama_set_kv_dump_layers(ctx, kv_layers.data(), kv_layers.size());
-        } catch (const std::exception & e) {
-            LOG_ERR("%s: --dump-kv-layers failed: %s\n", __func__, e.what());
+    // Activation taps. One registry drives the legacy --dump-kv-layers selection,
+    // the generic --taps option and the --dump-ffn-norm alias, so they can be
+    // combined freely and only one graph is ever built.
+    std::vector<dump_tap_entry> tap_apply_entries; // everything the context captures
+    std::vector<dump_tap_entry> tap_entries;       // only the ones this tool materialises
+
+    for (int32_t il : kv_layers) {
+        // dtype here is irrelevant: the K/V rows are read through the legacy
+        // getters and honours --dump-dtype, which can also be q8_0
+        tap_apply_entries.push_back({ LLAMA_DUMP_TAP_K, il, "f32" });
+        tap_apply_entries.push_back({ LLAMA_DUMP_TAP_V, il, "f32" });
+    }
+
+    {
+        std::string taps_spec   = params.dump_taps;
+        std::string dtypes_spec = params.dump_taps_dtype;
+
+        if (params.dump_ffn_norm) {
+            taps_spec = taps_spec.empty() ? "ffn_norm:all" : taps_spec + ",ffn_norm:all";
+        }
+        if (!params.dump_ffn_norm_dtype.empty()) {
+            const std::string entry = "ffn_norm=" + params.dump_ffn_norm_dtype;
+            dtypes_spec = dtypes_spec.empty() ? entry : dtypes_spec + "," + entry;
+        }
+
+        if (!taps_spec.empty()) {
+            std::string err;
+
+            if (!dump_resolve_taps(model, taps_spec, dtypes_spec, tap_apply_entries, err)) {
+                LOG_ERR("%s: %s\n", __func__, err.c_str());
+                return 1;
+            }
+
+            // the generic entries are the ones this tool writes; the legacy K/V
+            // pairs above are written by the K/V path below
+            for (const auto & e : tap_apply_entries) {
+                if (e.tap != LLAMA_DUMP_TAP_K && e.tap != LLAMA_DUMP_TAP_V) {
+                    tap_entries.push_back(e);
+                }
+            }
+        }
+    }
+
+    if (!tap_apply_entries.empty()) {
+        std::string err;
+
+        if (!dump_apply_taps(ctx, tap_apply_entries, err)) {
+            LOG_ERR("%s: --taps failed: %s\n", __func__, err.c_str());
             return 1;
         }
 
+        if (params.dump_max_ctx_bytes != 0) {
+            llama_set_dump_budget(ctx, params.dump_max_ctx_bytes);
+        }
+    }
+
+    if (!tap_entries.empty()) {
+        std::map<std::string, size_t> per_tap;
+        for (const auto & e : tap_entries) {
+            ++per_tap[llama_dump_tap_name(e.tap)];
+        }
+
+        std::string summary;
+        for (const auto & [name, n] : per_tap) {
+            summary += (summary.empty() ? "" : ", ") + name + " (" + std::to_string(n) + " layer(s))";
+        }
+
+        LOG_INF("%s: recording activation taps: %s\n", __func__, summary.c_str());
+
+        // Reserve once now so the row widths are known before the first document.
+        // That turns an over-budget selection into a startup error instead of a
+        // failure in the middle of a long corpus, and lets the per-document budget
+        // below be exact. A failure here is not fatal: the first decode reserves
+        // anyway and reports then.
+        const uint32_t n_reserve = std::min<uint32_t>(n_ctx, llama_n_ubatch(ctx));
+
+        if (llama_graph_reserve(ctx, n_reserve, 1, 1) != nullptr) {
+            size_t n_widths    = 0;
+            size_t n_per_token = 0;
+            size_t n_batch_b   = 0;
+
+            for (const auto & e : tap_entries) {
+                uint32_t width = 0;
+
+                if (!llama_get_dump_tap_n_embd(ctx, e.tap, e.layer, &width)) {
+                    continue;
+                }
+
+                ++n_widths;
+                n_per_token += (size_t) width * (e.dtype == "f16" ? 2 : 4);
+                n_batch_b   += (size_t) width * 4;
+            }
+
+            if (n_widths != 0) {
+                LOG_INF("%s: %zu tap(s) reserved: %.1f MiB host buffer at -b %d, %.1f KiB per token on disk\n",
+                        __func__, n_widths,
+                        (double) n_batch_b * n_batch / (1024.0*1024.0), n_batch,
+                        (double) n_per_token / 1024.0);
+            }
+        }
+    }
+
+    if (!kv_layers.empty()) {
         // a quantized cache type rotates K/V before storing them, and the trainer
         // or draft head this dump feeds reads the model basis, so it has to be
         // asked for explicitly
@@ -1857,6 +1954,16 @@ int main(int argc, char ** argv) {
                     llama_get_kv_dump_n_embd_k(ctx, i),
                     llama_get_kv_dump_n_embd_v(ctx, i));
         }
+    }
+
+    // Nothing enabled is a mistake, not a request for an archive of input_ids.
+    // Every output this tool can produce is listed here; an empty selection used
+    // to write a document with only ids and labels, which looks like a complete
+    // dump until a consumer tries to read the arrays it wanted.
+    if (!params.dump_hidden && kv_layers.empty() && tap_entries.empty() && !params.dump_targets) {
+        LOG_ERR("%s: no dump requested (--dump-hidden, --dump-kv-layers, --dump-ffn-norm, --dump-taps, --dump-targets)\n",
+                __func__);
+        return 1;
     }
 
     // enable extraction of the post-final-norm hidden state for every token in
@@ -1930,6 +2037,9 @@ int main(int argc, char ** argv) {
             // v_l is absent for a K-only layer, so only the K side is required
             required_entries.push_back("k_l" + std::to_string(il));
         }
+    }
+    for (const auto & e : tap_entries) {
+        required_entries.push_back(dump_tap_array_name(e.tap, e.layer));
     }
     if (params.dump_targets) {
         for (const char * name : { "target_meta", "target_counts", "target_lse",
@@ -2034,6 +2144,36 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<float>> kv_k(n_kv);
         std::vector<std::vector<float>> kv_v(n_kv);
 
+        // activation taps for this document: sized once the graph has been
+        // reserved, then filled chunk by chunk
+        std::vector<dump_tap_slot> tap_slots;
+        bool   tap_pending   = !tap_entries.empty();
+        size_t tap_ubatches  = 0;
+
+        // The archive is packed in memory, so a document that cannot fit the
+        // budget is refused before the forward pass instead of after it.
+        if (!tap_entries.empty() && params.dump_max_doc_bytes != 0) {
+            size_t projected = 0;
+
+            for (const auto & e : tap_entries) {
+                uint32_t width = 0;
+
+                if (!llama_get_dump_tap_n_embd(ctx, e.tap, e.layer, &width)) {
+                    continue;
+                }
+
+                projected += (size_t) width * tokens.size() * (e.dtype == "f16" ? 2 : 4);
+            }
+
+            if (projected > params.dump_max_doc_bytes) {
+                LOG_ERR("%s: doc %zu: the tap arrays alone would need %.1f MiB, over --max-doc-bytes %.1f MiB; "
+                        "skipping the document\n",
+                        __func__, doc_idx, (double) projected / (1024.0*1024.0),
+                        (double) params.dump_max_doc_bytes / (1024.0*1024.0));
+                continue;
+            }
+        }
+
         // build aligned labels: label[i] = next token id
         std::vector<int32_t> labels(tokens.size());
         for (size_t i = 0; i + 1 < tokens.size(); ++i) {
@@ -2113,6 +2253,38 @@ int main(int argc, char ** argv) {
                 if (const float * v = llama_get_kv_dump_v(ctx, i)) {
                     kv_v[i].insert(kv_v[i].end(), v, v + (size_t) n_chunk * nv);
                 }
+            }
+
+            // activation taps: the first chunk of the document is the first time
+            // the reserved graph exists, so that is where the row widths become
+            // known and the per-document buffers are sized
+            if (tap_pending) {
+                std::string err;
+
+                if (!dump_slots_init(ctx, tap_entries, tokens.size(), params.dump_allow_missing, tap_slots, err)) {
+                    LOG_ERR("%s: doc %zu: %s\n", __func__, doc_idx, err.c_str());
+                    return 1;
+                }
+
+                tap_pending = false;
+            }
+
+            if (!tap_slots.empty()) {
+                if (llama_get_dump_n_tokens(ctx) != (size_t) n_chunk) {
+                    LOG_ERR("%s: doc %zu: %zu of %lld tap rows captured at offset %lld\n",
+                            __func__, doc_idx, llama_get_dump_n_tokens(ctx),
+                            (long long) n_chunk, (long long) offset);
+                    return 1;
+                }
+
+                std::string err;
+
+                if (!dump_slots_drain(ctx, tap_slots, (size_t) offset, params.dump_allow_missing, err)) {
+                    LOG_ERR("%s: doc %zu: %s\n", __func__, doc_idx, err.c_str());
+                    return 1;
+                }
+
+                tap_ubatches += llama_get_dump_n_ubatches(ctx);
             }
 
             // the next-token distribution of every position in this chunk. this
@@ -2196,6 +2368,55 @@ int main(int argc, char ** argv) {
                     make_npy("<i4", { 1 }, &kv_basis, sizeof(kv_basis)) });
         }
 
+        // requested activation taps: <tap>_<il> as (n_tokens, row width), plus
+        // <tap>_layers and <tap>_meta = [version, n_embd, n_ubatches, flags]
+        if (!tap_slots.empty()) {
+            std::map<enum llama_dump_tap, std::vector<int32_t>> tap_layers;
+            std::map<enum llama_dump_tap, int64_t>              tap_width;
+
+            for (const auto & slot : tap_slots) {
+                if (!slot.produced) {
+                    continue;
+                }
+
+                if (!add_float_array(entries, slot.dtype, slot.name, (int64_t) slot.n_rows,
+                            (int64_t) slot.width, slot.rows.data())) {
+                    return 1;
+                }
+
+                tap_layers[slot.tap].push_back(slot.layer);
+
+                if (tap_width.find(slot.tap) == tap_width.end()) {
+                    tap_width[slot.tap] = slot.width;
+                }
+            }
+
+            for (auto & [tap, layers] : tap_layers) {
+                const std::string base = llama_dump_tap_name(tap);
+
+                entries.push_back({ base + "_layers",
+                        make_npy("<i4", { (int64_t) layers.size() }, layers.data(),
+                            layers.size()*sizeof(int32_t)) });
+
+                // flags bit 0: the document was split over more than one ubatch,
+                // so the rows come from more than one graph evaluation
+                const std::array<int32_t, 4> meta = {
+                    1,
+                    (int32_t) tap_width[tap],
+                    (int32_t) tap_ubatches,
+                    tap_ubatches > 1 ? 1 : 0,
+                };
+
+                entries.push_back({ base + "_meta",
+                        make_npy("<i4", { 4 }, meta.data(), meta.size()*sizeof(int32_t)) });
+            }
+
+            if (tap_ubatches > 1) {
+                LOG_INF("%s: doc %zu: %zu ubatches per document for the tap arrays\n",
+                        __func__, doc_idx, tap_ubatches);
+            }
+        }
+
         entries.push_back({ "input_ids", make_npy("<i4", { n_total }, input_ids.data(), input_ids.size() * sizeof(int32_t)) });
         entries.push_back({ "labels",    make_npy("<i4", { n_total }, labels.data(),    labels.size()    * sizeof(int32_t)) });
 
@@ -2215,6 +2436,28 @@ int main(int argc, char ** argv) {
                                    target_probs_mode(params.target_probs_dtype),
                                    params.target_prob_bits, target_tail_n, params.target_tail_degree)) {
                 return 1;
+            }
+        }
+
+        // make_npz() below is a store-only zip with 32-bit entry sizes, which is
+        // what numpy has always accepted and what the existing arrays are written
+        // with. It cannot express an entry of 4 GiB or more, so refuse instead of
+        // writing an archive whose central directory is wrong. llama-dump uses the
+        // streaming writer (common/dump-io) and handles any size.
+        {
+            size_t projected = 0;
+            for (const auto & [name, payload] : entries) {
+                (void) name;
+                projected += payload.size() + 64;
+            }
+
+            if (projected >= 0xFFFFFFFFull) {
+                LOG_ERR("%s: doc %zu: the archive would need %.1f GiB, past the 4 GiB limit of this "
+                        "writer; select fewer taps or layers, lower -b, or use llama-dump "
+                        "(safetensors/npz with zip64)\n",
+                        __func__, doc_idx, (double) projected / (1024.0*1024.0*1024.0));
+                ++n_failed;
+                continue;
             }
         }
 

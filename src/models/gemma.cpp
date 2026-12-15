@@ -61,7 +61,7 @@ llama_model_gemma::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -100,7 +100,7 @@ llama_model_gemma::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_norm(sa_out,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         {
@@ -115,7 +115,7 @@ llama_model_gemma::graph::graph(const llama_model & model, const llm_graph_param
         cur = ggml_add(ctx0, cur, sa_out);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

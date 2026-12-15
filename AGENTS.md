@@ -143,6 +143,15 @@ Key binaries are `llama-server`, `llama-cli`, `llama-bench`, and
   APIs rather than restoring fork-private verifier state.
 - Benchmark claims require the exact model files, command, prompt, sampling
   settings, hardware, and commit ID.
+- All activation capture goes through the tap registry
+  (`llama_set_dump_taps` / `res->t_dump` / `extract_taps`). Do not add another
+  per-feature `cparams` flag, host buffer, `ggml_set_output` call or extract
+  function for one consumer: register a tap, annotate the builder site with
+  `cb(cur, name, il, LLAMA_DUMP_TAP_*)`, and let the tools read
+  `llama_get_dump_tap_data()`. See `docs/dump-taps.md`.
+- A builder that truncates rows before a tap must be guarded with
+  `!cparams.dump.full_rows` and reduce again only before the LM head. The
+  `tests/dump-full-rows-allowlist.txt` ratchet only shrinks.
 
 ## Test and Benchmark
 

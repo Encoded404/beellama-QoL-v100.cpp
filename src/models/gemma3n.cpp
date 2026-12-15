@@ -141,7 +141,7 @@ llama_model_gemma3n::graph::graph(const llama_model & model, const llm_graph_par
 
         // norm
         cur = build_norm(cur, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // laurel
         ggml_tensor * laurel_out = laurel(cur, il);  // [n_embd, n_tokens]
@@ -205,7 +205,7 @@ llama_model_gemma3n::graph::graph(const llama_model & model, const llm_graph_par
         cb(attn_laurel, "attn_laurel", il);
 
         cur = build_norm(attn_laurel, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         {
@@ -258,7 +258,7 @@ llama_model_gemma3n::graph::graph(const llama_model & model, const llm_graph_par
         }
         cur = corrected;                                                       // [n_embd, n_tokens, n_altup]
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

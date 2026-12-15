@@ -125,10 +125,10 @@ llama_model_cogvlm::graph::graph(const llama_model & model, const llm_graph_para
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 ffn_up, NULL, NULL,
@@ -140,7 +140,7 @@ llama_model_cogvlm::graph::graph(const llama_model & model, const llm_graph_para
         cb(cur, "ffn_out", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

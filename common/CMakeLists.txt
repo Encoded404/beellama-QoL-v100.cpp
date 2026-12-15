@@ -77,6 +77,12 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
+    dump-io.cpp
+    dump-io.h
+    dump-session.cpp
+    dump-session.h
+    dump-spec.cpp
+    dump-spec.h
     fit.cpp
     fit.h
     fit-kvarn-tail.cpp

@@ -121,7 +121,7 @@ llama_model_rwkv6::graph::graph(const llama_model & model, const llm_graph_param
                                                token_shift->nb[2], n_embd * ggml_element_size(token_shift));
 
         ggml_tensor * att_norm = build_norm(inpL, layer->attn_norm, layer->attn_norm_b, LLM_NORM, il);
-        cb(att_norm, "attn_norm", il);
+        cb(att_norm, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * x_prev = ggml_concat(
             ctx0, att_shift,
@@ -130,10 +130,10 @@ llama_model_rwkv6::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_rwkv6_time_mix(rs_inp, att_norm, x_prev, ubatch, il);
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         ggml_tensor * ffn_norm = build_norm(ffn_inp, layer->attn_norm_2, layer->attn_norm_2_b, LLM_NORM, il);
-        cb(ffn_norm, "ffn_norm", il);
+        cb(ffn_norm, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         x_prev = ggml_concat(
             ctx0, ffn_shift,
@@ -165,7 +165,7 @@ llama_model_rwkv6::graph::graph(const llama_model & model, const llm_graph_param
             cur = ggml_scale(ctx0, cur, 0.5F);
         }
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

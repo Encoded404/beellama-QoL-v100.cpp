@@ -135,7 +135,7 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         const int   n_rot_l      = hparams.n_rot(il);
 
         ggml_tensor * cur_norm = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur_norm, "attn_norm", il);
+        cb(cur_norm, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur_norm);
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
@@ -162,7 +162,7 @@ llama_model_gemma4_assistant::graph::graph(const llama_model & model, const llm_
         cb(attn_out, "attn_out", il);
 
         cur = build_norm(attn_out, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   nullptr, nullptr,

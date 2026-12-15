@@ -148,7 +148,7 @@ llama_model_exaone4::graph<iswa>::graph(const llama_model & model, const llm_gra
         cb(cur, "attn_post_norm", il);
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         cur = build_ffn(ffn_inp,
@@ -164,7 +164,7 @@ llama_model_exaone4::graph<iswa>::graph(const llama_model & model, const llm_gra
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

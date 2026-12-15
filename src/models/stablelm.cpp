@@ -71,7 +71,7 @@ llama_model_stablelm::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
                 LLM_NORM, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * inpSA = cur;
 
@@ -122,7 +122,7 @@ llama_model_stablelm::graph::graph(const llama_model & model, const llm_graph_pa
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         {
@@ -131,7 +131,7 @@ llama_model_stablelm::graph::graph(const llama_model & model, const llm_graph_pa
                         model.layers[il].ffn_norm,
                         model.layers[il].ffn_norm_b,
                         LLM_NORM, il);
-                cb(cur, "ffn_norm", il);
+                cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
             } else {
                 // parallel residual
                 cur = inpSA;
@@ -147,7 +147,7 @@ llama_model_stablelm::graph::graph(const llama_model & model, const llm_graph_pa
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

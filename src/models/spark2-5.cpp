@@ -69,7 +69,7 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         const int64_t n_head_i = hparams.n_head(il);
         const int64_t n_head_kv_i = hparams.n_head_kv(il);
@@ -114,10 +114,10 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up, nullptr, nullptr,
@@ -125,11 +125,11 @@ llama_model_spark2_5::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].ffn_down, nullptr, nullptr,
                 nullptr,
                 LLM_FFN_GELU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_out", il);
+        cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

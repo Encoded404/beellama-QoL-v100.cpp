@@ -255,7 +255,7 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
         const auto & layer = model.layers[il];
         ggml_tensor * inpSA = inpL;
         ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         if (hparams.is_recr(il)) {
             const auto * mctx_cur = inp_rs->mctx;
@@ -400,7 +400,7 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
         inpL = cur;
     }
 

@@ -832,3 +832,86 @@ llama_build_and_test(test-target-probs-codec.cpp)
 # Unit test for the version-3 target selection rules and the log-log tail fit.
 # Synthetic rows only, so it runs on any build and is labelled main.
 llama_build_and_test(test-target-dump-rules.cpp)
+
+# Unit test for the activation-tap selection bitmap (src/llama-dump.h).
+# Pure bookkeeping: no model, no context, no backend, so it runs everywhere and
+# is labelled main.
+llama_build_and_test(test-dump-spec.cpp)
+
+# Behavioural test for the activation-tap facility at the API level: the
+# full-row contract, the empty disabled layout, setter validation, the admission
+# budget and per-call chunking. Needs a model, so it is labelled model.
+llama_build_and_test(test-dump-capture.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-dump-capture PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# Streaming dump writers (common/dump-io). Synthetic data only: no model, so it
+# is labelled main. The byte-level format checks are in test-dump-format.py.
+llama_build_and_test(test-dump-io.cpp)
+
+# Byte-level checks for the streaming dump writers: the C++ writer test produces
+# the files, this reads them back with zipfile and numpy (including a sparse
+# 8.8 GB ZIP64 archive). No model.
+if (Python3_Interpreter_FOUND)
+    add_test(
+        NAME test-dump-format
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-dump-format.py
+            --bin ${CMAKE_BINARY_DIR}/bin/test-dump-io)
+    set_property(TEST test-dump-format PROPERTY LABELS main)
+    set_property(TEST test-dump-format PROPERTY DEPENDS test-dump-io)
+
+    # Builder-coverage ratchets: tap annotations, full-row support and the
+    # layer-input slot. Reads src/models/*.cpp only, so it runs everywhere.
+    add_test(
+        NAME test-dump-tap-coverage-static
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-dump-tap-coverage-static.py)
+    set_property(TEST test-dump-tap-coverage-static PROPERTY LABELS main)
+endif()
+
+# End-to-end --dump-ffn-norm / --dump-taps on the downloaded fixture: shapes,
+# chunk invariance, the last-layer rows, the alias, dtype, metadata, errors and
+# --skip-existing.
+if (LLAMA_BUILD_EXAMPLES AND Python3_Interpreter_FOUND)
+    add_test(
+        NAME test-dump-taps
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-dump-taps.py
+            --dump ${CMAKE_BINARY_DIR}/bin/llama-embedding-dump
+            --ld ${CMAKE_BINARY_DIR}/bin/llama-dump
+            --model ${MODEL_DEST}
+            --workdir ${CMAKE_BINARY_DIR}/dump-taps-test)
+    set_property(TEST test-dump-taps PROPERTY LABELS "model")
+    set_property(TEST test-dump-taps PROPERTY FIXTURES_REQUIRED test-download-model)
+endif()
+
+# The tap facility must be inert when nothing is selected: this compares the
+# default graph's op/type/ne/nb/name serialization against a committed baseline.
+# Note: tests/snapshots/*.schema are quantization-type baselines (a different
+# fixture, consumed by test-quant-type-selection); the graph baseline lives in
+# tests/graph-snapshots/.
+if (Python3_Interpreter_FOUND)
+    add_test(
+        NAME test-graph-ops-static
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-graph-ops-static.py
+            --bin ${CMAKE_BINARY_DIR}/bin/test-export-graph-ops
+            --model ${MODEL_DEST})
+    set_property(TEST test-graph-ops-static PROPERTY LABELS "model")
+    set_property(TEST test-graph-ops-static PROPERTY FIXTURES_REQUIRED test-download-model)
+endif()
+
+# gemma4-moe28 tap identity: with a uniform router, k = n_expert and C = n_expert
+# the routed block is exactly the dense FFN, so the dumped ffn_norm rows must
+# satisfy that identity in numpy. Builds its own 28-expert tiny model, so it
+# needs no downloaded fixture.
+if (LLAMA_BUILD_EXAMPLES AND Python3_Interpreter_FOUND)
+    add_test(
+        NAME test-gemma4-moe28-dump
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-gemma4-moe28-dump.py
+            --dump ${CMAKE_BINARY_DIR}/bin/llama-embedding-dump
+            --ld ${CMAKE_BINARY_DIR}/bin/llama-dump
+            --workdir ${CMAKE_BINARY_DIR}/gemma4-moe28-dump-test)
+    set_property(TEST test-gemma4-moe28-dump PROPERTY LABELS "model")
+endif()

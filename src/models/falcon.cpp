@@ -72,7 +72,7 @@ llama_model_falcon::graph::graph(const llama_model & model, const llm_graph_para
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
                 LLM_NORM, il);
-        cb(attn_norm, "attn_norm", il);
+        cb(attn_norm, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -135,7 +135,7 @@ llama_model_falcon::graph::graph(const llama_model & model, const llm_graph_para
         cur = ggml_add(ctx0, cur, inpL);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

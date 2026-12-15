@@ -187,6 +187,81 @@ LLAMA_API float * llama_get_kv_dump_k(struct llama_context * ctx, size_t i);
 LLAMA_API float * llama_get_kv_dump_v(struct llama_context * ctx, size_t i);
 
 //
+// activation taps
+//
+// One facility for every per-token activation a context can expose: the layer
+// input, the attention norm output, Q/K/V as attention consumes them, the
+// attention output, and the feed-forward norm/in/out and layer output. A tap is
+// selected per layer; the graph registers the tensor as an output and the
+// context copies its rows to a host buffer per ubatch. See
+// plans/activation-dump-facility.md and docs/dump-taps.md.
+//
+// The selection is a replacement, not an addition: the first call and every
+// later call define exactly which (tap, layer) pairs are captured. Changing it
+// after the first decode is supported and forces a graph rebuild.
+//
+// Contract:
+//  - layer is 0 .. n_layer()-1 for every tap; llama_dump_tap layer_inp also
+//    accepts n_layer(), the existing "output of the last layer" slot
+//  - requires n_seq_max == 1: rows are in token order, which only holds for a
+//    single sequence; a multi-sequence context is rejected at the setter
+//  - a tap the architecture does not produce is reported, never silently
+//    written as a short array
+LLAMA_API void llama_set_dump_taps(
+        struct llama_context * ctx,
+        const enum llama_dump_tap * taps,
+        const int32_t * layers,
+        size_t n);
+
+// Disable every tap. Equivalent to llama_set_dump_taps(ctx, nullptr, nullptr, 0).
+LLAMA_API void llama_clear_dump_taps(struct llama_context * ctx);
+
+// Admission budget for the context-side tap memory, in bytes; 0 means
+// unlimited. The context checks the compute buffers in graph_reserve() (tap
+// tensors are pinned graph outputs, so each one permanently grows the compute
+// buffer) before the scheduler allocates, and the host segment in
+// output_reserve(). Either check logs the required and allowed sizes and fails
+// the decode instead of running out of memory. The setter requests a reserve, so
+// the next decode applies the new value.
+LLAMA_API void llama_set_dump_budget(struct llama_context * ctx, size_t max_ctx_bytes);
+
+// Bytes of host buffer the tap segment took in the last output_reserve().
+// Zero when no tap is enabled, which is also the assertion that the default
+// output layout is unchanged.
+LLAMA_API size_t llama_get_dump_ctx_bytes(const struct llama_context * ctx);
+
+// Row width of a tap, as recorded by the last graph reserve. Returns false when
+// the tap is not enabled for that layer or the builder did not produce it;
+// *n_embd is left untouched in that case.
+LLAMA_API bool llama_get_dump_tap_n_embd(
+        const struct llama_context * ctx,
+        enum llama_dump_tap tap,
+        int32_t layer,
+        uint32_t * n_embd);
+
+// Rows the last llama_decode()/llama_encode() call captured, all ubatches
+// concatenated. A consumer that processes a document in several calls sums this
+// across them.
+LLAMA_API size_t llama_get_dump_n_tokens(const struct llama_context * ctx);
+
+// Number of ubatches the last call was split into. Per call: a consumer that
+// processes a document in several calls sums this across the document.
+LLAMA_API size_t llama_get_dump_n_ubatches(const struct llama_context * ctx);
+
+// Host rows of a tap for the last call, in token order, f32 regardless of any
+// file dtype. Synchronizes the context. Returns nullptr when the tap is not
+// enabled or did not produce a full row block in that call. Valid until the next
+// decode.
+LLAMA_API const float * llama_get_dump_tap_data(
+        struct llama_context * ctx,
+        enum llama_dump_tap tap,
+        int32_t layer);
+
+// Stable lower-case name of a tap, for messages and archive keys. Returns
+// nullptr for LLAMA_DUMP_TAP_NONE and LLAMA_DUMP_TAP_COUNT.
+LLAMA_API const char * llama_dump_tap_name(enum llama_dump_tap tap);
+
+//
 // model/context data extraction
 //
 

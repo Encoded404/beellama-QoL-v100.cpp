@@ -1,6 +1,7 @@
 *
 !*.*
 !snapshots/
+!graph-snapshots/
 !fusion/
 *.o
 ggml-common.h

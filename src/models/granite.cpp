@@ -165,7 +165,7 @@ llama_model_granite::graph::graph(
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         cur = build_attention_layer(
@@ -251,7 +251,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-    cb(ffn_inp, "ffn_inp", il);
+    cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
     // feed-forward network (non-MoE)
     if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -259,7 +259,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-                cb(cur, "ffn_norm", il);
+                cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
@@ -274,7 +274,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-                cb(cur, "ffn_norm", il);
+                cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 model.layers[il].ffn_gate_inp,
@@ -314,7 +314,7 @@ ggml_tensor * llama_model_granite::graph::build_layer_ffn(
     cb(cur, "ffn_out", il);
 
     cur = build_cvec(cur, il);
-    cb(cur, "l_out", il);
+    cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
     return cur;
 }

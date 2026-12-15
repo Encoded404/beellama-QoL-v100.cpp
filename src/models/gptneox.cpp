@@ -106,7 +106,7 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
                 LLM_NORM, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -150,7 +150,7 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
                     model.layers[il].ffn_norm,
                     model.layers[il].ffn_norm_b,
                     LLM_NORM, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
@@ -166,7 +166,7 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
             cur = ggml_add(ctx0, cur, attn_out);
 
             cur = build_cvec(cur, il);
-            cb(cur, "l_out", il);
+            cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
             // input for next layer
             inpL = cur;
@@ -176,13 +176,13 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
             // x = x + ffn(ln2(x))
 
             ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-            cb(ffn_inp, "ffn_inp", il);
+            cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
             cur = build_norm(ffn_inp,
                     model.layers[il].ffn_norm,
                     model.layers[il].ffn_norm_b,
                     LLM_NORM, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
@@ -190,12 +190,12 @@ llama_model_gptneox::graph::graph(const llama_model & model, const llm_graph_par
                     model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
                     NULL,
                     LLM_FFN_GELU, LLM_FFN_SEQ, il);
-            cb(cur, "ffn_out", il);
+            cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
             cur = ggml_add(ctx0, cur, ffn_inp);
 
             cur = build_cvec(cur, il);
-            cb(cur, "l_out", il);
+            cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
             // input for next layer
             inpL = cur;

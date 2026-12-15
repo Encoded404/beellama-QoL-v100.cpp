@@ -268,7 +268,7 @@ llama_model_clef::graph::graph(const llama_model & model_base, const llm_graph_p
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(cur, il);
@@ -293,7 +293,7 @@ llama_model_clef::graph::graph(const llama_model & model_base, const llm_graph_p
         cb(cur, "ffn_out", il);
 
         cur = ggml_add(ctx0, cur, ffn_residual);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

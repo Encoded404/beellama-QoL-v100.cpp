@@ -132,7 +132,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -171,12 +171,12 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == n_layer - 1 && inp_out_ids && !cparams.dump.full_rows) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network (non-MoE)
         if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -184,7 +184,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
             cur = build_norm(ffn_inp,
                     model.layers[il].ffn_norm, NULL,
                     LLM_NORM_RMS, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   model.layers[il].ffn_up_s,
@@ -198,7 +198,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
             cur = build_norm(ffn_inp,
                     model.layers[il].ffn_norm, NULL,
                     LLM_NORM_RMS, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_moe_ffn(cur,
                     model.layers[il].ffn_gate_inp,
@@ -221,7 +221,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
         cb(cur, "ffn_out", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;
@@ -236,6 +236,13 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     res->t_embd = cur;
 
     if constexpr (!embed) {
+        // Full-row mode kept every prompt row through the last layer's FFN so
+        // that its taps are complete. Only the LM head goes back to the output
+        // rows, so there is no full-vocabulary matmul over the prompt.
+        if (cparams.dump.full_rows && inp_out_ids) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
         // lm_head
         cur = build_lora_mm(model.output, cur, model.output_s);
 

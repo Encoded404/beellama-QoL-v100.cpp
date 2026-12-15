@@ -171,7 +171,7 @@ llama_model_cohere2moe::graph::graph(const llama_model & model, const llm_graph_
         const bool force_rope = static_cast<uint32_t>(il) < hparams.n_layer_dense_lead;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, cohere2moe_norm_type, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * ffn_inp = cur;
 
@@ -258,7 +258,7 @@ llama_model_cohere2moe::graph::graph(const llama_model & model, const llm_graph_
         cur = ggml_add(ctx0, cur, attn_out);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

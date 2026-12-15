@@ -100,7 +100,7 @@ llama_model_plamo3::graph<iswa>::graph(const llama_model & model, const llm_grap
         }
 
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * qkv = build_lora_mm(model.layers[il].wqkv, cur);
         cb(cur, "wqkv", il);
@@ -156,7 +156,7 @@ llama_model_plamo3::graph<iswa>::graph(const llama_model & model, const llm_grap
         residual = cur;
 
         cur = build_norm(cur, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   NULL, NULL,
@@ -173,7 +173,7 @@ llama_model_plamo3::graph<iswa>::graph(const llama_model & model, const llm_grap
         cb(cur, "ffn_residual", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

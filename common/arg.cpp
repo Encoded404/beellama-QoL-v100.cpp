@@ -5429,14 +5429,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.jsonl_path = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_EMBEDDING}).set_env("LLAMA_ARG_JSONL"));
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_JSONL"));
     add_opt(common_arg(
         {"--output-dir"}, "PATH",
-        string_format("directory for the per-document .npz hidden-state dump files (default: %s)", params.dump_outdir.c_str()),
+        string_format("directory for the per-document dump files (default: %s)", params.dump_outdir.c_str()),
         [](common_params & params, const std::string & value) {
             params.dump_outdir = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_EMBEDDING}).set_env("LLAMA_ARG_DUMP_OUTDIR"));
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_OUTDIR"));
+    add_opt(common_arg(
+        {"--format"}, "{safetensors,npz,dir}",
+        string_format("container for the recorded arrays (default: %s)\n"
+            "  safetensors - json header, raw data, no crc, no 4 GiB limit\n"
+            "  npz - numpy archive, store-only with zip64 when over 4 GiB\n"
+            "  dir - one raw file per array plus meta.json, for debugging",
+            params.dump_taps_format.empty() ? std::string("safetensors") : params.dump_taps_format),
+        [](common_params & params, const std::string & value) {
+            params.dump_taps_format = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_FORMAT_OUT"));
+    add_opt(common_arg(
+        {"--out"}, "PATH",
+        "output file for a single document (default: dump.<format>)",
+        [](common_params & params, const std::string & value) {
+            params.dump_out_path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_OUT"));
+
     add_opt(common_arg(
         {"--dump-format"}, "FORMAT",
         string_format("extra per-token arrays in each .npz dump (default: %s)\n"
@@ -5495,6 +5514,87 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.dump_kv_pre_rotation = value;
         }
     ).set_examples({LLAMA_EXAMPLE_EMBEDDING}).set_env("LLAMA_ARG_DUMP_KV_PRE_ROTATION"));
+    // -- activation taps ------------------------------------------------------
+    // The generic form. Everything below it is a thin alias over this one.
+    add_opt(common_arg(
+        {"--taps", "--dump-taps"}, "SPEC",
+        "activation taps to record, as a comma-separated list of name[:layers][=dtype]\n"
+        "  names: layer_inp, attn_norm, q, k, v, attn_out, ffn_inp, ffn_norm,\n"
+        "         ffn_norm_exps, ffn_out, l_out\n"
+        "  layers: all (default), none, N, N-M, N+N+...\n"
+        "  layer_inp also accepts n_layer, the output of the last layer\n"
+        "  example: --taps ffn_norm:all=f16,layer_inp:0,attn_norm:0-3\n"
+        "  arrays are <tap>_<il> of shape (n_tokens, n_embd) plus <tap>_layers",
+        [](common_params & params, const std::string & value) {
+            params.dump_taps = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_TAPS"));
+    add_opt(common_arg(
+        {"--taps-dtype", "--dump-taps-dtype"}, "SPEC",
+        "per-tap dtype for --taps: tap=f32 or tap=f16 (default: f32)\n"
+        "  example: --taps-dtype ffn_norm=f16,k=f16",
+        [](common_params & params, const std::string & value) {
+            params.dump_taps_dtype = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_TAPS_DTYPE"));
+    add_opt(common_arg(
+        {"--dump-ffn-norm"},
+        {"--no-dump-ffn-norm"},
+        string_format("record the feed-forward norm of every layer (default: %s)\n"
+            "  alias for --taps ffn_norm:all. each layer adds one array ffn_norm_<il>\n"
+            "  of shape (n_tokens, n_embd), one row per prompt token, plus ffn_norm_layers\n"
+            "  and ffn_norm_meta = [version, n_embd, n_ubatches, flags]; flags bit 0 is set\n"
+            "  when a document was split over more than one ubatch. this is the tensor\n"
+            "  the feed-forward block consumes, so it is also the input of a sparse or\n"
+            "  dense MoE bank on the architectures that route from it",
+            params.dump_ffn_norm ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.dump_ffn_norm = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_FFN_NORM"));
+    add_opt(common_arg(
+        {"--dump-ffn-norm-dtype"}, "{f32,f16}",
+        string_format("dtype for the --dump-ffn-norm arrays (default: %s)\n"
+            "  alias for --taps-dtype ffn_norm=...",
+            params.dump_ffn_norm_dtype.empty() ? std::string("f32") : params.dump_ffn_norm_dtype),
+        [](common_params & params, const std::string & value) {
+            params.dump_ffn_norm_dtype = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_FFN_NORM_DTYPE"));
+    add_opt(common_arg(
+        {"--allow-missing"},
+        {"--no-allow-missing"},
+        string_format("skip a requested tap the architecture does not produce instead of failing\n"
+            "  (default: %s)\n"
+            "  without this, a tap the builder does not annotate, or a last layer the builder\n"
+            "  truncates before its FFN, is a hard error rather than a short array",
+            params.dump_allow_missing ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.dump_allow_missing = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_ALLOW_MISSING"));
+    add_opt(common_arg(
+        {"--max-ctx-bytes"}, "N",
+        "cap on the context-side memory the taps may use, in bytes (default: unlimited)\n"
+        "  tap tensors are pinned graph outputs, so each enabled tap permanently grows the\n"
+        "  compute buffer by width x -ub x 4 bytes, and the host copy costs width x -b x 4.\n"
+        "  the context checks both before allocating and reports the sizes that fit\n"
+        "  instead of running out of memory",
+        [](common_params & params, const std::string & value) {
+            params.dump_max_ctx_bytes = (size_t) std::stoull(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_MAX_CTX_BYTES"));
+    add_opt(common_arg(
+        {"--max-doc-bytes"}, "N",
+        string_format("per-document output budget in bytes (default: %zu)\n"
+            "  a document whose projected archive would exceed it is reported and skipped\n"
+            "  before the forward pass instead of failing mid-write",
+            params.dump_max_doc_bytes),
+        [](common_params & params, const std::string & value) {
+            params.dump_max_doc_bytes = (size_t) std::stoull(value);
+        }
+    ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_MAX_DOC_BYTES"));
+
     add_opt(common_arg(
         {"--skip-existing"},
         {"--no-skip-existing"},

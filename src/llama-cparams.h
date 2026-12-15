@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-dump.h"
 
 #include <cstdint>
 #include <vector>
@@ -84,6 +85,13 @@ struct llama_cparams {
     // un-rotation - so a dump never mixes bases. has no effect on layers whose
     // attention route does not transform K/V.
     bool kv_dump_pre_rotation = false;
+
+    // The activation-tap selection. Every capture path (per-layer inputs, K/V
+    // rows, Q/attention output and the builder-named taps) is a set of
+    // (tap, layer) pairs in here. Empty by default, in which case no tap tensor
+    // is registered, no graph output is added and the default graph is
+    // bit-identical to a build without this facility.
+    llama_dump_spec dump;
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

@@ -93,6 +93,7 @@ enum llama_example {
     LLAMA_EXAMPLE_COMPLETION,
     LLAMA_EXAMPLE_CLI,
     LLAMA_EXAMPLE_EMBEDDING,
+    LLAMA_EXAMPLE_DUMP,
     LLAMA_EXAMPLE_PERPLEXITY,
     LLAMA_EXAMPLE_RETRIEVAL,
     LLAMA_EXAMPLE_PASSKEY,
@@ -743,6 +744,18 @@ struct common_params {
     bool        dump_hidden_raw = false; // expose the raw pre-norm last-layer hidden instead
     bool        dump_kv_pre_rotation = false; // record the K/V rows from before the cache-domain transform
     bool        dump_skip_existing = false; // skip documents whose .npz already exists (resume a long run)
+
+    // activation taps (llama-embedding-dump, llama-dump). --taps is the generic
+    // form; --dump-ffn-norm is an alias for "ffn_norm:all".
+    std::string dump_taps        = "";     // comma-separated name[:layers][=dtype] list
+    std::string dump_taps_dtype  = "";     // per-tap dtype override, tap=f32|f16
+    bool        dump_ffn_norm    = false;  // alias for --taps ffn_norm:all
+    std::string dump_ffn_norm_dtype = "";  // alias for --taps-dtype ffn_norm=...
+    bool        dump_allow_missing = false; // skip taps the architecture does not produce
+    size_t      dump_max_ctx_bytes = 0;    // cap on the context-side tap memory; 0 = unlimited
+    size_t      dump_max_doc_bytes = 8ull*1024*1024*1024; // per-document output budget
+    std::string dump_taps_format = "";     // llama-dump output format: safetensors (default), npz, dir
+    std::string dump_out_path    = "";     // llama-dump output file (single document)
     bool        dump_verify_writes = false; // re-read each written .npz from the device and compare it to what was written
     int32_t     dump_verify_retries = 3;    // write attempts per document before it is removed and reported failed
 

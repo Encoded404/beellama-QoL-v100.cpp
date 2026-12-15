@@ -208,7 +208,7 @@ llama_model_nemotron_h::graph::graph(const llama_model & model, const llm_graph_
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         if (hparams.is_recr(il)) {
             // ssm layer //
@@ -334,7 +334,7 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
     }
 
     cur = build_cvec(cur, il);
-    cb(cur, "l_out", il);
+    cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
     return cur;
 }

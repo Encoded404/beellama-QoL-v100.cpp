@@ -258,7 +258,7 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
 
         // Add residual and update it
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // Apply FFN norm to the sum
         cur = build_norm(ffn_inp,
@@ -272,7 +272,7 @@ llama_model_eagle3::graph<false>::graph(const llama_model & model, const llm_gra
                 model.layers[il].ffn_down, NULL, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_out", il);
+        cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
         // Output norm with residual
         cur = ggml_add(ctx0, cur, ffn_inp);

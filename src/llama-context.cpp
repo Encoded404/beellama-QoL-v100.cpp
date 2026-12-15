@@ -450,6 +450,18 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
+    // tap host views and per-call bookkeeping, sized once so that selection
+    // changes and extraction never allocate
+    for (auto & v : dump_buf) {
+        v.assign(LLAMA_DUMP_MAX_LAYERS, buffer_view<float>{nullptr, 0});
+    }
+    for (auto & v : dump_done) {
+        v.assign(LLAMA_DUMP_MAX_LAYERS, 0);
+    }
+    for (auto & v : dump_reported) {
+        v.assign(LLAMA_DUMP_MAX_LAYERS, 0);
+    }
+
     cparams.ctx_type          = params.ctx_type;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
@@ -1972,6 +1984,257 @@ uint32_t llama_context::get_kv_dump_n_embd_v(size_t i) const {
     return model.hparams.n_embd_v_gqa(get_kv_dump_layer(i));
 }
 
+//
+// activation taps
+//
+
+bool llama_context::get_dump_tap_n_embd(enum llama_dump_tap tap, int32_t layer, uint32_t * n_embd) const {
+    if (n_embd == nullptr) {
+        return false;
+    }
+
+    if (!cparams.dump.get(tap, layer)) {
+        return false;
+    }
+
+    const llm_graph_result * res = get_gf_res_reserve();
+    if (res == nullptr) {
+        return false;
+    }
+
+    const uint32_t width = res->get_dump_width((int) tap, layer);
+    if (width == 0) {
+        return false;
+    }
+
+    *n_embd = width;
+
+    return true;
+}
+
+size_t llama_context::get_dump_n_tokens() const {
+    return dump_n_tokens;
+}
+
+size_t llama_context::get_dump_n_ubatches() const {
+    return dump_n_ubatches;
+}
+
+size_t llama_context::get_dump_ctx_bytes() const {
+    return dump_ctx_bytes;
+}
+
+const float * llama_context::get_dump_tap_data(enum llama_dump_tap tap, int32_t layer) {
+    if ((int) tap < 0 || tap >= LLAMA_DUMP_TAP_COUNT) {
+        return nullptr;
+    }
+
+    if (layer < 0 || layer >= (int) LLAMA_DUMP_MAX_LAYERS) {
+        return nullptr;
+    }
+
+    if (!cparams.dump.get(tap, layer)) {
+        return nullptr;
+    }
+
+    // the async copies were issued during decode(); make them visible before
+    // handing the rows out
+    synchronize();
+
+    output_reorder();
+
+    // rows exist only when the last call produced a full block for this tap;
+    // a short or absent block is reported by extract_taps()/report_missing_taps()
+    // and must not be read as if it were complete
+    if (!dump_done[tap][layer]) {
+        return nullptr;
+    }
+
+    const buffer_view<float> & buf = dump_buf[tap][layer];
+
+    if (!buf.has_data()) {
+        return nullptr;
+    }
+
+    return buf.data;
+}
+
+void llama_context::set_dump_budget(size_t max_ctx_bytes) {
+    cparams.dump.max_ctx_bytes = max_ctx_bytes;
+
+    // the checks run inside graph_reserve()/output_reserve(), so the next decode
+    // has to go through a reserve for the new budget to be applied
+    sched_need_reserve = true;
+}
+
+void llama_context::clear_dump_taps() {
+    set_dump_taps({});
+}
+
+void llama_context::set_dump_taps(const std::vector<std::pair<enum llama_dump_tap, int32_t>> & taps) {
+    const auto & hparams = model.hparams;
+
+    if (cparams.n_seq_max > 1 && !taps.empty()) {
+        throw std::runtime_error(format("%s: activation taps require a single sequence (n_seq_max == %u); "
+                    "rows are in ubatch order and would interleave across sequences",
+                    __func__, cparams.n_seq_max));
+    }
+
+    llama_dump_spec next;
+    next.max_ctx_bytes = cparams.dump.max_ctx_bytes;
+
+    const int32_t n_layer = (int32_t) hparams.n_layer();
+
+    std::vector<std::pair<enum llama_dump_tap, int32_t>> selected;
+    selected.reserve(taps.size());
+
+    for (const auto & [tap, layer] : taps) {
+        const char * name = llama_dump_tap_name(tap);
+
+        if (name == nullptr) {
+            throw std::runtime_error(format("%s: invalid tap id %d", __func__, (int) tap));
+        }
+
+        // n_layer is the legal extra slot of LAYER_INP only: it is the input of
+        // the head, i.e. the output of the last layer
+        const int32_t layer_max = tap == LLAMA_DUMP_TAP_LAYER_INP ? n_layer : n_layer - 1;
+
+        if (layer < 0 || layer > layer_max) {
+            throw std::runtime_error(format("%s: tap '%s' layer %d is outside [0, %d]",
+                        __func__, name, layer, layer_max));
+        }
+
+        if (std::find(selected.begin(), selected.end(), std::make_pair(tap, layer)) != selected.end()) {
+            continue;
+        }
+
+        selected.emplace_back(tap, layer);
+
+        next.set(tap, layer, true);
+    }
+
+    if (next.any() && model.hparams.n_layer() == 0) {
+        throw std::runtime_error(format("%s: model has no layers to tap", __func__));
+    }
+
+    // replacing the selection: the bits are rebuilt from scratch, so clear the
+    // legacy LAYER_INP flags that are no longer selected
+    std::fill(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), false);
+    for (const auto & [tap, layer] : selected) {
+        if (tap == LLAMA_DUMP_TAP_LAYER_INP) {
+            cparams.embeddings_layer_inp[layer] = true;
+        }
+    }
+
+    // keep the K/V selection in sync for the legacy getters and for the
+    // speculative draft path, which reads kv_dump_layers directly
+    std::vector<int32_t> kv_layers;
+    for (const auto & [tap, layer] : selected) {
+        if ((tap == LLAMA_DUMP_TAP_K || tap == LLAMA_DUMP_TAP_V)) {
+            if (std::find(kv_layers.begin(), kv_layers.end(), layer) == kv_layers.end()) {
+                kv_layers.push_back(layer);
+            }
+        }
+    }
+    std::sort(kv_layers.begin(), kv_layers.end());
+
+    const bool kv_selection_changed =
+        kv_layers != kv_dump_layers ||
+        cparams.kv_dump_layers.size() != hparams.n_layer();
+
+    if (kv_selection_changed) {
+        kv_dump_layers = kv_layers;
+
+        cparams.kv_dump_layers.assign(hparams.n_layer(), false);
+        for (int32_t il : kv_layers) {
+            cparams.kv_dump_layers[il] = true;
+        }
+
+        kv_dump_k.assign(kv_layers.size(), buffer_view<float>{nullptr, 0});
+        kv_dump_v.assign(kv_layers.size(), buffer_view<float>{nullptr, 0});
+    }
+
+    cparams.dump = next;
+
+    // the new selection changes the graph outputs, and the host segment has to
+    // be re-sized
+    sched_need_reserve = true;
+
+    for (auto & v : dump_reported) {
+        std::fill(v.begin(), v.end(), 0);
+    }
+
+    if (!selected.empty()) {
+        std::vector<int32_t> layers;
+        for (const auto & [tap, layer] : selected) {
+            (void) tap;
+            if (std::find(layers.begin(), layers.end(), layer) == layers.end()) {
+                layers.push_back(layer);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: capturing %zu tap(s) over %zu layer(s); full_rows=%d, budget=%s\n",
+                __func__, selected.size(), layers.size(), (int) cparams.dump.full_rows,
+                cparams.dump.max_ctx_bytes == 0 ? "unlimited" :
+                format("%zu MiB", cparams.dump.max_ctx_bytes / (1024*1024)).c_str());
+    } else {
+        LLAMA_LOG_INFO("%s: no activation taps selected\n", __func__);
+    }
+}
+
+void llama_context::dump_tap_fail(enum llama_dump_tap tap, int32_t il, const char * reason) {
+    if (tap < 0 || tap >= LLAMA_DUMP_TAP_COUNT) {
+        return;
+    }
+
+    if (il < 0 || il >= (int) LLAMA_DUMP_MAX_LAYERS) {
+        return;
+    }
+
+    if (dump_reported[tap][il]) {
+        return;
+    }
+
+    dump_reported[tap][il] = 1;
+
+    LLAMA_LOG_ERROR("%s: tap '%s' layer %d: %s\n",
+            __func__, llama_dump_tap_name(tap), il, reason);
+}
+
+void llama_context::report_missing_taps() {
+    if (!cparams.dump.any()) {
+        return;
+    }
+
+    const llm_graph_result * res = get_gf_res_reserve();
+
+    if (res == nullptr) {
+        return;
+    }
+
+    for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+        for (int32_t il = 0; il <= (int32_t) model.hparams.n_layer(); ++il) {
+            if (!cparams.dump.get((enum llama_dump_tap) tap, il)) {
+                continue;
+            }
+
+            if (res->get_dump((int) tap, il) != nullptr) {
+                continue;
+            }
+
+            if (dump_reported[tap][il]) {
+                continue;
+            }
+
+            dump_reported[tap][il] = 1;
+
+            LLAMA_LOG_ERROR("%s: tap '%s' layer %d is not produced by architecture '%s'; "
+                    "this builder does not implement the tap (see plans/activation-dump-facility.md)\n",
+                    __func__, llama_dump_tap_name((enum llama_dump_tap) tap), il, model.arch_name().c_str());
+        }
+    }
+}
+
 llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     output_reorder();
 
@@ -2172,6 +2435,10 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
 
     cparams.embeddings_layer_inp[lid] = enable;
 
+    // the layer input is a tap like any other; keep the registry in sync so that
+    // one extraction path serves both the legacy getter and the new one
+    cparams.dump.set(LLAMA_DUMP_TAP_LAYER_INP, (int32_t) lid, enable);
+
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
 }
@@ -2210,6 +2477,17 @@ void llama_context::set_kv_dump_layers(const std::vector<int32_t> & layers) {
     kv_dump_layers = selected;
     kv_dump_k.assign(selected.size(), buffer_view<float>{nullptr, 0});
     kv_dump_v.assign(selected.size(), buffer_view<float>{nullptr, 0});
+
+    // K/V rows are taps too (LLAMA_DUMP_TAP_K / _V). Replace only those bits so
+    // that a selection made through llama_set_dump_taps() survives this call.
+    for (int32_t il = 0; il < (int32_t) hparams.n_layer(); ++il) {
+        cparams.dump.set(LLAMA_DUMP_TAP_K, il, false);
+        cparams.dump.set(LLAMA_DUMP_TAP_V, il, false);
+    }
+    for (int32_t il : selected) {
+        cparams.dump.set(LLAMA_DUMP_TAP_K, il, true);
+        cparams.dump.set(LLAMA_DUMP_TAP_V, il, true);
+    }
 
     LLAMA_LOG_INFO("%s: selected %zu layer(s) for K/V dumping\n", __func__, selected.size());
 
@@ -2632,7 +2910,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // extract the per-layer K/V rows selected for dumping
-    extract_kv_dump(res, 0, n_tokens);
+    extract_taps(res, 0, n_tokens);
 
     dump_graph_inputs(res, 0, n_tokens);
 
@@ -2810,6 +3088,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+
+    // a new logical batch: the tap rows of the previous call are no longer valid
+    dump_n_tokens   = 0;
+    dump_n_ubatches = 0;
+    for (auto & v : dump_done) {
+        std::fill(v.begin(), v.end(), 0);
+    }
 
     sched_reserve();
 
@@ -3030,9 +3315,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
-
-        extract_kv_dump(res, n_tokens_prev, ubatch.n_tokens);
+        // one extraction path for every activation tap (layer inputs, K/V, Q,
+        // attention output and the builder-named taps)
+        bool extract_all_idxs = extract_taps(res, n_tokens_prev, ubatch.n_tokens);
 
         dump_graph_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
@@ -3156,7 +3441,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
-    const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
     bool has_logits     = true;
@@ -3171,7 +3455,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     size_t backend_float_count = 0;
     size_t backend_token_count = 0;
-    size_t embd_layer_inp_float_count = 0;
 
     logits.size     = has_logits     ? n_vocab*n_outputs_max     : 0;
     embd.size       = has_embd       ? n_embd_out*n_outputs_max  : 0;
@@ -3183,16 +3466,25 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_nextn.size = (size_t) n_embd_out * n_batch;
     }
 
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        if (enabled) {
-            embd_layer_inp_float_count += (size_t) n_embd * n_batch;
-        }
+    // The tap segment. Its size is derived from the widths the reserve graph
+    // recorded, so a tap the builder did not produce contributes nothing and the
+    // default layout (no tap selected) is bit-identical to a build without this
+    // facility. Every legacy capture path (layer inputs, K/V, Q, attention
+    // output) is expressed as taps, so this is the only segment for them.
+    const size_t dump_float_count = cparams.dump.any() ? dump_host_bytes(n_batch)/sizeof(float) : 0;
+    const size_t dump_bytes       = dump_float_count*sizeof(float);
+
+    if (!cparams.dump.any()) {
+        GGML_ASSERT(dump_bytes == 0 && "the tap segment must be empty when no tap is selected");
     }
 
-    size_t kv_dump_float_count = 0;
-
-    for (int32_t il : kv_dump_layers) {
-        kv_dump_float_count += ((size_t) hparams.n_embd_k_gqa(il) + (size_t) hparams.n_embd_v_gqa(il)) * n_batch;
+    if (cparams.dump.max_ctx_bytes != 0 && dump_bytes > cparams.dump.max_ctx_bytes) {
+        LLAMA_LOG_ERROR("%s: tap capture needs %.1f MiB of host buffer at -b %u "
+                "(%zu value(s)) but the budget is %.1f MiB. Lower -b, select fewer taps or "
+                "layers, or raise --max-ctx-bytes.\n",
+                __func__, dump_bytes/(1024.0*1024.0), n_batch, dump_float_count,
+                cparams.dump.max_ctx_bytes/(1024.0*1024.0));
+        return 0;
     }
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
@@ -3209,8 +3501,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
     const size_t new_size  =
-        (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + kv_dump_float_count + backend_float_count) * sizeof(float) +
-        (                                                                         backend_token_count) * sizeof(llama_token);
+        (logits.size + embd.size + embd_nextn.size + dump_float_count + backend_float_count) * sizeof(float) +
+        (                                                             backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
@@ -3227,12 +3519,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             logits.data = nullptr;
             embd.data = nullptr;
             embd_nextn.data = nullptr;
-            for (auto & layer_inp : embd_layer_inp) {
-                layer_inp = {nullptr, 0};
-            }
-            for (size_t i = 0; i < kv_dump_k.size(); ++i) {
-                kv_dump_k[i] = {nullptr, 0};
-                kv_dump_v[i] = {nullptr, 0};
+            for (auto & v : dump_buf) {
+                for (auto & view : v) {
+                    view = {nullptr, 0};
+                }
             }
         }
 
@@ -3265,24 +3555,49 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     embd_nextn = has_embd_nextn ? buffer_view<float>{(float *) (base + offset), embd_nextn.size} : buffer_view<float>{nullptr, 0};
     offset += embd_nextn.size * sizeof(float);
 
-    for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
-        if (cparams.embeddings_layer_inp[il]) {
-            embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
-            offset += embd_layer_inp[il].size * sizeof(float);
-        } else {
-            embd_layer_inp[il] = buffer_view<float>{nullptr, 0};
+    // Tap views, in the same (tap, layer) order dump_host_bytes() summed, so the
+    // sizes above and the offsets here cannot disagree.
+    {
+        const llm_graph_result * res_reserve = get_gf_res_reserve();
+
+        for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+            for (int32_t il = 0; il <= (int32_t) hparams.n_layer(); ++il) {
+                if (!cparams.dump.get((enum llama_dump_tap) tap, il)) {
+                    dump_buf[tap][il] = buffer_view<float>{nullptr, 0};
+                    continue;
+                }
+
+                const uint32_t width = res_reserve != nullptr ? res_reserve->get_dump_width((int) tap, il) : 0;
+
+                if (width == 0) {
+                    // requested but not produced by this builder; reported once
+                    dump_buf[tap][il] = buffer_view<float>{nullptr, 0};
+                    continue;
+                }
+
+                dump_buf[tap][il] = buffer_view<float>{(float *) (base + offset), (size_t) width * n_batch};
+                offset += dump_buf[tap][il].size * sizeof(float);
+            }
         }
+    }
+
+    // the legacy views alias the tap buffers, so the old getters and the
+    // batch-order reordering keep working without a second allocation
+    for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
+        embd_layer_inp[il] = (size_t) il < dump_buf[LLAMA_DUMP_TAP_LAYER_INP].size() ?
+                dump_buf[LLAMA_DUMP_TAP_LAYER_INP][il] : buffer_view<float>{nullptr, 0};
     }
 
     for (size_t i = 0; i < kv_dump_layers.size(); ++i) {
         const int32_t il = kv_dump_layers[i];
 
-        kv_dump_k[i] = buffer_view<float>{(float *) (base + offset), (size_t) hparams.n_embd_k_gqa(il) * n_batch};
-        offset += kv_dump_k[i].size * sizeof(float);
-
-        kv_dump_v[i] = buffer_view<float>{(float *) (base + offset), (size_t) hparams.n_embd_v_gqa(il) * n_batch};
-        offset += kv_dump_v[i].size * sizeof(float);
+        kv_dump_k[i] = (size_t) il < dump_buf[LLAMA_DUMP_TAP_K].size() ?
+                dump_buf[LLAMA_DUMP_TAP_K][il] : buffer_view<float>{nullptr, 0};
+        kv_dump_v[i] = (size_t) il < dump_buf[LLAMA_DUMP_TAP_V].size() ?
+                dump_buf[LLAMA_DUMP_TAP_V][il] : buffer_view<float>{nullptr, 0};
     }
+
+    dump_ctx_bytes = dump_float_count*sizeof(float);
 
     if (has_sampling) {
         sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
@@ -3337,83 +3652,155 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     return n_outputs_max;
 }
 
-bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+// One extraction path for every activation tap. Each selected (tap, layer)
+// either contributes a full block of `n_tokens` rows at `token_offset`, or it is
+// reported once and contributes nothing - a short block is never written, so a
+// consumer can rely on every row it gets being the real activation.
+bool llama_context::extract_taps(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    if (n_tokens == 0 || !cparams.dump.any() || res == nullptr) {
+        return false;
+    }
+
+    ++dump_n_ubatches;
+
     bool extracted = false;
-    for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
-        if (!cparams.embeddings_layer_inp[il]) {
-            continue;
-        }
-        if (!embd_layer_inp[il].has_data()) {
-            GGML_ABORT("output layer input buffer not allocated");
-        }
-        ggml_tensor * t = res->get_layer_inp((int) il);
-        if (!t) {
-            GGML_ABORT("layer input tensor not found");
-        }
 
-        const size_t nbytes = ggml_nbytes(t);
-        const size_t nfloats = nbytes / sizeof(float);
-        GGML_ASSERT(n_tokens > 0);
-        GGML_ASSERT(nfloats % n_tokens == 0);
-
-        const size_t row_floats = nfloats / n_tokens;
-        GGML_ASSERT(row_floats == model.hparams.n_embd);
-        const size_t dst_offset = token_offset * row_floats;
-        GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
-
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-        GGML_ASSERT(backend != nullptr);
-        // Tensor-split backends require a zero source offset.
-        ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-        extracted = true;
-    }
-    return extracted;
-}
-
-void llama_context::extract_kv_dump(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
-    if (kv_dump_layers.empty() || n_tokens == 0) {
-        return;
-    }
-
-    for (size_t i = 0; i < kv_dump_layers.size(); ++i) {
-        const int il = kv_dump_layers[i];
-
-        for (int which = 0; which < 2; ++which) {
-            ggml_tensor * t = which == 0 ? res->get_kv_dump_k(il) : res->get_kv_dump_v(il);
-            buffer_view<float> & buf = which == 0 ? kv_dump_k[i] : kv_dump_v[i];
-
-            // the layer did not emit this tensor (for example it caches K only,
-            // or it reuses an earlier layer's K/V)
-            if (t == nullptr || !buf.has_data()) {
+    for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+        for (int32_t il = 0; il <= (int32_t) model.hparams.n_layer(); ++il) {
+            if (!cparams.dump.get((enum llama_dump_tap) tap, il)) {
                 continue;
             }
 
-            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            ggml_tensor * t = res->get_dump((int) tap, il);
+            buffer_view<float> & buf = dump_buf[tap][il];
 
-            // the host buffer is sized from n_embd_k/v_gqa(il); a layer whose
-            // cached K/V is not that wide (an MLA-style latent cache, say) is
-            // reported rather than silently mis-packed
-            const size_t n_floats   = ggml_nelements(t);
-            const size_t row_floats = buf.size / cparams.n_batch;
-
-            if (n_floats != n_tokens*row_floats) {
-                LLAMA_LOG_ERROR("%s: layer %d: %s holds %zu floats for %zu tokens, expected %zu per token; "
-                        "skipping the K/V dump for this layer\n",
-                        __func__, il, which == 0 ? "K" : "V", n_floats, n_tokens, row_floats);
+            if (t == nullptr) {
+                // report_missing_taps() explains this once per reserve
                 continue;
             }
 
-            const size_t dst_offset = token_offset * row_floats;
+            if (!buf.has_data()) {
+                dump_tap_fail((enum llama_dump_tap) tap, il,
+                        "no host buffer was reserved for it; call llama_set_dump_taps() before the first decode");
+                continue;
+            }
 
-            GGML_ASSERT(dst_offset + n_floats <= buf.size);
+            if (t->type != GGML_TYPE_F32) {
+                const std::string msg = format("its tensor is %s, expected f32", ggml_type_name(t->type));
+                dump_tap_fail((enum llama_dump_tap) tap, il, msg.c_str());
+                continue;
+            }
+
+            const size_t row     = res->get_dump_width((int) tap, il);
+            const size_t n_float = ggml_nelements(t);
+
+            if (row == 0 || n_float != n_tokens*row) {
+                const std::string msg = format(
+                        "short: %zu value(s) for %zu token(s) at %zu value(s) per row. "
+                        "This builder truncates the layer before the tap and does not implement "
+                        "dump.full_rows yet (tier B, see plans/activation-dump-facility.md)",
+                        n_float, n_tokens, row);
+                dump_tap_fail((enum llama_dump_tap) tap, il, msg.c_str());
+                continue;
+            }
+
+            const size_t dst = token_offset*row;
+
+            if (dst + n_float > buf.size) {
+                const std::string msg = format(
+                        "host buffer holds %zu value(s), need %zu for %zu token(s) at token offset %zu; "
+                        "lower -b or raise --max-ctx-bytes",
+                        buf.size, dst + n_float, n_tokens, token_offset);
+                dump_tap_fail((enum llama_dump_tap) tap, il, msg.c_str());
+                continue;
+            }
 
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
             GGML_ASSERT(backend != nullptr);
 
-            ggml_backend_tensor_get_async(backend, t, buf.data + dst_offset, 0, n_floats*sizeof(float));
+            // Tensor-split backends require a zero source offset.
+            ggml_backend_tensor_get_async(backend, t, buf.data + dst, 0, n_float*sizeof(float));
+
+            dump_done[tap][il] = 1;
+            extracted = true;
         }
     }
+
+    dump_n_tokens = std::max(dump_n_tokens, token_offset + n_tokens);
+
+    return extracted;
 }
+
+size_t llama_context::dump_host_bytes(size_t n_rows) const {
+    if (!cparams.dump.any()) {
+        return 0;
+    }
+
+    const llm_graph_result * res = get_gf_res_reserve();
+
+    if (res == nullptr) {
+        return 0;
+    }
+
+    size_t n_floats = 0;
+
+    for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+        for (int32_t il = 0; il <= (int32_t) model.hparams.n_layer(); ++il) {
+            if (!cparams.dump.get((enum llama_dump_tap) tap, il)) {
+                continue;
+            }
+
+            n_floats += (size_t) res->get_dump_width((int) tap, il)*n_rows;
+        }
+    }
+
+    return n_floats*sizeof(float);
+}
+
+// Tap tensors are marked as graph outputs, and a graph output is never freed by
+// the compute allocator (ggml-alloc.c), so every enabled tap permanently grows
+// the compute buffer by width x n_tokens x 4 bytes. That allocation happens in
+// ggml_backend_sched_reserve(), which only reports a generic failure - so the
+// admission check has to run before it, on the graph we are about to hand over.
+bool llama_context::check_dump_compute_budget(const llm_graph_result * res, uint32_t n_tokens) const {
+    if (!cparams.dump.any() || cparams.dump.max_ctx_bytes == 0 || res == nullptr) {
+        return true;
+    }
+
+    size_t n_floats = 0;
+    size_t n_taps   = 0;
+
+    for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+        for (int32_t il = 0; il <= (int32_t) model.hparams.n_layer(); ++il) {
+            if (!cparams.dump.get((enum llama_dump_tap) tap, il)) {
+                continue;
+            }
+
+            const uint32_t width = res->get_dump_width((int) tap, il);
+            if (width == 0) {
+                continue;
+            }
+
+            n_floats += (size_t) width*n_tokens;
+            ++n_taps;
+        }
+    }
+
+    const size_t bytes = n_floats*sizeof(float);
+
+    if (bytes <= cparams.dump.max_ctx_bytes) {
+        return true;
+    }
+
+    LLAMA_LOG_ERROR("%s: tap capture needs %.1f MiB of compute buffer for %zu tap(s) "
+            "(%zu value(s) at -ub %u) but the budget is %.1f MiB. "
+            "Lower -ub, select fewer taps or layers, or raise --max-ctx-bytes.\n",
+            __func__, bytes/(1024.0*1024.0), n_taps, n_floats, n_tokens,
+            cparams.dump.max_ctx_bytes/(1024.0*1024.0));
+
+    return false;
+}
+
 
 // Record the basis the K/V in the attn-io dump directory are in. The rows can be
 // the ones the cache stores, which a quantized cache type rotates for
@@ -3581,7 +3968,6 @@ void llama_context::dump_attn_io(const llm_graph_result * res, size_t token_offs
 
 void llama_context::output_reorder() {
     const uint64_t n_vocab     = model.vocab.n_tokens();
-    const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
 
     for (size_t s = 0; s < output_swaps.size(); ++s) {
@@ -3647,10 +4033,21 @@ void llama_context::output_reorder() {
                     std::swap(embd_nextn.data[i*n_embd_out + k], embd_nextn.data[j*n_embd_out + k]);
                 }
             }
-            for (auto & layer : embd_layer_inp) {
-                if (layer.has_data()) {
-                    for (size_t k = 0; k < n_embd; ++k) {
-                        std::swap(layer.data[i*n_embd + k], layer.data[j*n_embd + k]);
+            // every tap row block was filled in ubatch order, so it needs the
+            // same permutation. embd_layer_inp aliases dump_buf[LAYER_INP], so
+            // this loop covers the legacy view too - do not swap twice.
+            for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+                for (int32_t il = 0; il < (int32_t) LLAMA_DUMP_MAX_LAYERS; ++il) {
+                    buffer_view<float> & view = dump_buf[tap][il];
+
+                    if (!view.has_data() || cparams.n_batch == 0) {
+                        continue;
+                    }
+
+                    const size_t width = view.size / cparams.n_batch;
+
+                    for (size_t k = 0; k < width; ++k) {
+                        std::swap(view.data[i*width + k], view.data[j*width + k]);
                     }
                 }
             }
@@ -3849,6 +4246,19 @@ ggml_cgraph * llama_context::graph_reserve(
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
+
+    // The tap tensors are graph outputs and a graph output is never freed by the
+    // compute allocator, so their cost lands in the buffers reserved below. Check
+    // it here - the widths are known now, and the scheduler has not allocated
+    // yet - so an oversized selection produces the actionable numbers instead of
+    // a generic allocation failure.
+    if (cparams.dump.any()) {
+        if (!split_only && !check_dump_compute_budget(res, (uint32_t) ubatch.n_tokens)) {
+            return nullptr;
+        }
+
+        report_missing_taps();
+    }
 
     // initialize scheduler with the specified graph
     if (split_only) {
@@ -5759,6 +6169,53 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+//
+// activation taps
+//
+
+void llama_set_dump_taps(llama_context * ctx, const enum llama_dump_tap * taps, const int32_t * layers, size_t n) {
+    std::vector<std::pair<enum llama_dump_tap, int32_t>> selected;
+
+    if (taps != nullptr && n > 0) {
+        selected.reserve(n);
+
+        for (size_t i = 0; i < n; ++i) {
+            // layers is optional: a null list selects layer 0 for every tap
+            selected.emplace_back(taps[i], layers != nullptr ? layers[i] : 0);
+        }
+    }
+
+    ctx->set_dump_taps(selected);
+}
+
+void llama_clear_dump_taps(llama_context * ctx) {
+    ctx->clear_dump_taps();
+}
+
+void llama_set_dump_budget(llama_context * ctx, size_t max_ctx_bytes) {
+    ctx->set_dump_budget(max_ctx_bytes);
+}
+
+size_t llama_get_dump_ctx_bytes(const llama_context * ctx) {
+    return ctx->get_dump_ctx_bytes();
+}
+
+bool llama_get_dump_tap_n_embd(const llama_context * ctx, enum llama_dump_tap tap, int32_t layer, uint32_t * n_embd) {
+    return ctx->get_dump_tap_n_embd(tap, layer, n_embd);
+}
+
+size_t llama_get_dump_n_tokens(const llama_context * ctx) {
+    return ctx->get_dump_n_tokens();
+}
+
+size_t llama_get_dump_n_ubatches(const llama_context * ctx) {
+    return ctx->get_dump_n_ubatches();
+}
+
+const float * llama_get_dump_tap_data(llama_context * ctx, enum llama_dump_tap tap, int32_t layer) {
+    return ctx->get_dump_tap_data(tap, layer);
 }
 
 void llama_set_kv_dump_layers(llama_context * ctx, const int32_t * layers, size_t n_layers) {

@@ -592,7 +592,7 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
         cb(cur, "hc_attn_pre", il);
 
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
         ggml_build_forward_expand(gf, cur);
 
         if (hparams.is_recr(il)) {
@@ -610,7 +610,7 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
         cb(cur, "hc_ffn_pre", il);
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
@@ -646,7 +646,7 @@ llama_model_glm5_next::graph::graph(const llama_model & model, const llm_graph_p
 
         inpL = build_hc_post(cur, residual, post, comb, il);
         inpL = build_cvec(inpL, il);
-        cb(inpL, "l_out", il);
+        cb(inpL, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
     }
 
     // narrow to the output tokens, then collapse the streams

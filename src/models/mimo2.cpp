@@ -120,7 +120,7 @@ llama_model_mimo2::graph::graph(const llama_model & model, const llm_graph_param
         // self_attention
         {
             cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-            cb(cur, "attn_norm", il);
+            cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
             ggml_tensor * Qcur;
             ggml_tensor * Kcur;
@@ -191,12 +191,12 @@ llama_model_mimo2::graph::graph(const llama_model & model, const llm_graph_param
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -227,7 +227,7 @@ llama_model_mimo2::graph::graph(const llama_model & model, const llm_graph_param
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

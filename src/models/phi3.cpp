@@ -100,7 +100,7 @@ llama_model_phi3::graph<iswa>::graph(const llama_model & model, const llm_graph_
                     model.layers[il].attn_norm,
                     model.layers[il].attn_norm_b,
                     LLM_NORM_RMS, il);
-            cb(attn_norm_output, "attn_norm", il);
+            cb(attn_norm_output, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], attn_norm_output,
                     n_embd_head, n_head, n_head_kv, il);
@@ -137,7 +137,7 @@ llama_model_phi3::graph<iswa>::graph(const llama_model & model, const llm_graph_
         cur = build_norm(cur,
                 model.layers[il].ffn_norm, model.layers[il].ffn_norm_b,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -166,7 +166,7 @@ llama_model_phi3::graph<iswa>::graph(const llama_model & model, const llm_graph_
         cur = ggml_add(ctx0, residual, cur);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

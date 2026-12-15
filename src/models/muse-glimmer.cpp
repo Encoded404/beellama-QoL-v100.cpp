@@ -89,7 +89,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
         // pre-attention norm (weight+1 folded at conversion time)
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {
@@ -148,11 +148,11 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // pre-FFN norm
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // SwiGLU dense FFN
         cur = build_ffn(cur,
@@ -169,7 +169,7 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }

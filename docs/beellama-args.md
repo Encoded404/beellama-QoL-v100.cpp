@@ -540,6 +540,34 @@ motivates it.
 | `GGML_CUDA_DQ_Q6K` | Arch default (on for RDNA3.5) | Same `0`/`1`/arch-default semantics for the Q6_K dequant-float matvec arm. |
 | `GGML_CUDA_DQ_ROWS` | `1` | Rows per block for the dequant matvec kernels. Only `1`/`2`/`4`/`8` are instantiated; anything else warns and uses `1`. |
 
+## Activation taps
+
+The per-token activation dump is one facility with one selection, shared by
+`llama-embedding-dump` and the new `llama-dump` tool. Full documentation:
+`docs/dump-taps.md`.
+
+| option | tool | meaning |
+| --- | --- | --- |
+| `--taps SPEC` / `--dump-taps SPEC` | both | comma-separated `name[:layers][=dtype]`. names: `layer_inp`, `attn_norm`, `q`, `k`, `v`, `attn_out`, `ffn_inp`, `ffn_norm`, `ffn_norm_exps`, `ffn_out`, `l_out`. layers: `all` (default), `none`, `N`, `N-M`, `N+N+…`; `layer_inp` also accepts `n_layer` |
+| `--taps-dtype SPEC` / `--dump-taps-dtype SPEC` | both | per-tap dtype, `tap=f32|f16` (default `f32`) |
+| `--dump-ffn-norm` | both | alias of `--taps ffn_norm:all`: one `ffn_norm_<il>` array of `(n_tokens, n_embd)` per layer, plus `ffn_norm_layers` and `ffn_norm_meta` |
+| `--dump-ffn-norm-dtype {f32,f16}` | both | alias of `--taps-dtype ffn_norm=…` (default `f32`) |
+| `--allow-missing` | both | skip a tap the architecture does not produce instead of failing. The skip is left out of the archive, never padded |
+| `--max-ctx-bytes N` | both | cap on the context-side tap memory; `0` (default) is unlimited. Checked in `graph_reserve()` before the scheduler allocates and in `output_reserve()` |
+| `--max-doc-bytes N` | both | per-document output budget (default 8 GiB) |
+| `--format {safetensors,npz,dir}` | `llama-dump` | container (default `safetensors`) |
+| `--out PATH` | `llama-dump` | output file for a single document |
+| `--prompt TEXT` / `--file PATH` / `--jsonl PATH` | `llama-dump` | input: one prompt, one text file, or `{"text": "..."}` per line |
+
+The tap arrays are `<tap>_<il>` (`(n_tokens, row_width)`), `<tap>_layers`
+(ascending) and `<tap>_meta` (`[version, row_width, n_ubatches, flags]`, flags
+bit 0 = the document spanned more than one ubatch). K/V keep the short
+`k_<il>`/`v_<il>` names. `--dump-kv-layers` keeps its `k_l<il>`/`v_l<il>`,
+`kv_layers` and `kv_basis` arrays and now feeds the same registry.
+
+With no tap selected nothing changes on the default path: no graph output, no
+host segment, bit-identical logits.
+
 ## Migration from earlier versions
 
 | Earlier spelling or surface | v0.4.0 behavior | Replacement |

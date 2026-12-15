@@ -66,7 +66,7 @@ llama_model_talkie::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * inp_skip = embd_skip;
 
         cur = build_norm(inpL, nullptr, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -105,10 +105,10 @@ llama_model_talkie::graph::graph(const llama_model & model, const llm_graph_para
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, nullptr, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   nullptr, nullptr,
@@ -116,7 +116,7 @@ llama_model_talkie::graph::graph(const llama_model & model, const llm_graph_para
                 model.layers[il].ffn_down, nullptr, model.layers[il].ffn_down_s,
                 nullptr,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_out", il);
+        cb(cur, "ffn_out", il, LLAMA_DUMP_TAP_FFN_OUT);
 
         cur = ggml_add(ctx0, cur, ffn_inp);
 
@@ -126,7 +126,7 @@ llama_model_talkie::graph::graph(const llama_model & model, const llm_graph_para
         cur = ggml_add(ctx0, cur, skip);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

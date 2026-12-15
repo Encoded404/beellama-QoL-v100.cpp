@@ -296,7 +296,7 @@ llama_model_granite_switch::graph::graph(
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         cur = build_attention_layer(cur, inp_pos, adapter_ids, inp_attn, model, n_embd_head, il);
 
@@ -405,10 +405,10 @@ ggml_tensor * llama_model_granite_switch::graph::build_layer_ffn(
         cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
     }
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-    cb(ffn_inp, "ffn_inp", il);
+    cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
     cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
-    cb(cur, "ffn_norm", il);
+    cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
     ggml_tensor * g = build_switched_lora_mm(layer.ffn_gate, sl.a_gate, sl.b_gate, cur, adapter_ids);
     ggml_tensor * u = build_switched_lora_mm(layer.ffn_up,   sl.a_up,   sl.b_up,   cur, adapter_ids);
@@ -423,7 +423,7 @@ ggml_tensor * llama_model_granite_switch::graph::build_layer_ffn(
     cur = ggml_add(ctx0, cur, ffn_inp);
 
     cur = build_cvec(cur, il);
-    cb(cur, "l_out", il);
+    cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
     return cur;
 }

@@ -122,7 +122,7 @@ llama_model_jamba::graph::graph(const llama_model & model, const llm_graph_param
         const int64_t n_head_kv = hparams.n_head_kv(il);
 
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         if (n_head_kv == 0) {
             cur = build_mamba_layer(inp_hybrid->get_recr(), cur, model, ubatch, il);
@@ -143,10 +143,10 @@ llama_model_jamba::graph::graph(const llama_model & model, const llm_graph_param
         }
         // residual
         struct ggml_tensor * ffn_inp = ggml_add(ctx0, inpL, cur);
-        cb(cur, "ffn_inp", il);
+        cb(cur, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         if (model.layers[il].ffn_gate_inp == nullptr) {
@@ -177,7 +177,7 @@ llama_model_jamba::graph::graph(const llama_model & model, const llm_graph_param
         cur = ggml_add(ctx0, ffn_inp, cur);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

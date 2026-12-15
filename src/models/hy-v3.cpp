@@ -124,7 +124,7 @@ llama_model_hy_v3::graph::graph(const llama_model & model, const llm_graph_param
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -148,16 +148,16 @@ llama_model_hy_v3::graph::graph(const llama_model & model, const llm_graph_param
             cb(cur, "attn_out", il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked && !cparams.dump.full_rows) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if (model.layers[il].ffn_gate_inp == nullptr) {
             // dense FFN (leading dense blocks)
@@ -203,7 +203,7 @@ llama_model_hy_v3::graph::graph(const llama_model & model, const llm_graph_param
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         inpL = cur;
     }
@@ -213,6 +213,13 @@ llama_model_hy_v3::graph::graph(const llama_model & model, const llm_graph_param
     // Post-final-norm hidden state: what the MTP draft head's hnorm consumes.
     // vLLM feeds the target model's normed output states, and the MTP layer
     // itself returns final_layernorm(h), so the chained state is post-norm.
+    // Full-row mode kept every prompt row so that the last layer's taps are
+    // complete. Reduce to the output rows before the hidden state that the draft
+    // heads consume is published, so a masked nextn request keeps its contract.
+    if (cparams.dump.full_rows && cparams.embeddings_nextn_masked && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 

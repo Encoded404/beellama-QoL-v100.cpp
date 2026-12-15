@@ -155,7 +155,7 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * inpSA = inpL;
 
         cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_build_forward_expand(gf, cur);
 
@@ -168,7 +168,7 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
+        if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked && !cparams.dump.full_rows) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -193,7 +193,7 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
         cb(cur, "post_moe", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // Input for next layer
         inpL = cur;
@@ -202,6 +202,13 @@ llama_model_qwen3next::graph::graph(const llama_model & model, const llm_graph_p
 
     // post-norm hidden state is input to both the LM head and the MTP head
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    // Full-row mode kept every prompt row so that the last layer's taps are
+    // complete. Reduce to the output rows before the hidden state that the draft
+    // heads consume is published, so a masked nextn request keeps its contract.
+    if (cparams.dump.full_rows && cparams.embeddings_nextn_masked && inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;

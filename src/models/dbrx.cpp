@@ -69,7 +69,7 @@ llama_model_dbrx::graph::graph(const llama_model & model, const llm_graph_params
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -103,7 +103,7 @@ llama_model_dbrx::graph::graph(const llama_model & model, const llm_graph_params
         }
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         // MoE branch
@@ -129,7 +129,7 @@ llama_model_dbrx::graph::graph(const llama_model & model, const llm_graph_params
         cb(cur, "ffn_out", il);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

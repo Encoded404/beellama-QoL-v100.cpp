@@ -59,7 +59,7 @@ llama_model_plamo::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_tensor * sa_inp = cur;
 
@@ -112,7 +112,7 @@ llama_model_plamo::graph::graph(const llama_model & model, const llm_graph_param
         cur = ggml_add(ctx0, cur, inpL);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

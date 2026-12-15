@@ -1,0 +1,130 @@
+# Builders that still truncate the last layer before its FFN.
+#
+# Every file listed here captures ffn_norm (and the other builder-named taps) for
+# layers 0 .. n_layer-2 only: the last layer is truncated to the output rows
+# before its feed-forward block, so its tap is short. The tool reports that as a
+# hard error naming the architecture and this plan, never as a short array.
+#
+# The list may only shrink. To move a file to the supported set:
+#   1. add `&& !cparams.dump.full_rows` to the `il == n_layer - 1 && inp_out_ids`
+#      condition
+#   2. reduce to the output rows again just before the LM head, i.e.
+#      `if (cparams.dump.full_rows && inp_out_ids) cur = ggml_get_rows(ctx0, cur, inp_out_ids);`
+#      after res->t_embd is set (and before any published nextn hidden when that
+#      hidden is masked)
+#   3. add the architecture to tests/test-dump-capture.cpp, or to the tool test
+#   4. delete the line below
+#
+# Supported today (tier A): llama, gemma4, qwen3, qwen3moe, qwen3next, qwen35,
+# qwen35moe, deepseek2, deepseek32, deepseek4, step35, hy-v3.
+
+src/models/afmoe.cpp
+src/models/apertus.cpp
+src/models/arcee.cpp
+src/models/arctic.cpp
+src/models/arwkv7.cpp
+src/models/baichuan.cpp
+src/models/bailingmoe.cpp
+src/models/bailingmoe2.cpp
+src/models/bailingmoe3.cpp
+src/models/bert.cpp
+src/models/bitnet.cpp
+src/models/bloom.cpp
+src/models/chameleon.cpp
+src/models/chatglm.cpp
+src/models/codeshell.cpp
+src/models/cohere2.cpp
+src/models/cohere2moe.cpp
+src/models/command-r.cpp
+src/models/dbrx.cpp
+src/models/deci.cpp
+src/models/deepseek.cpp
+src/models/dots1.cpp
+src/models/dots3note.cpp
+src/models/dream.cpp
+src/models/ernie4-5-moe.cpp
+src/models/eurobert.cpp
+src/models/exaone-moe.cpp
+src/models/exaone.cpp
+src/models/exaone4.cpp
+src/models/falcon-h1.cpp
+src/models/falcon.cpp
+src/models/gemma-embedding.cpp
+src/models/gemma.cpp
+src/models/gemma2.cpp
+src/models/gemma3.cpp
+src/models/glm-dsa.cpp
+src/models/glm4-moe.cpp
+src/models/glm4.cpp
+src/models/gpt2.cpp
+src/models/gptneox.cpp
+src/models/granite-hybrid.cpp
+src/models/granite-swa.cpp
+src/models/granite-switch.cpp
+src/models/granite.cpp
+src/models/grok.cpp
+src/models/grovemoe.cpp
+src/models/hunyuan-moe.cpp
+src/models/hunyuan-vl.cpp
+src/models/internlm2.cpp
+src/models/jais.cpp
+src/models/jais2.cpp
+src/models/jamba.cpp
+src/models/kimi-linear.cpp
+src/models/laguna.cpp
+src/models/lfm2.cpp
+src/models/llada-moe.cpp
+src/models/llada.cpp
+src/models/llama4.cpp
+src/models/maincoder.cpp
+src/models/mamba.cpp
+src/models/maple.cpp
+src/models/mellum.cpp
+src/models/minicpm3.cpp
+src/models/minimax-01.cpp
+src/models/minimax-m2.cpp
+src/models/minimax-m3.cpp
+src/models/mistral3.cpp
+src/models/modern-bert.cpp
+src/models/mpt.cpp
+src/models/muse-glimmer.cpp
+src/models/nanbeige.cpp
+src/models/nemotron-h.cpp
+src/models/nemotron.cpp
+src/models/neo-bert.cpp
+src/models/olmo.cpp
+src/models/olmo2.cpp
+src/models/olmoe.cpp
+src/models/openai-moe.cpp
+src/models/openelm.cpp
+src/models/orion.cpp
+src/models/pangu-embed.cpp
+src/models/phi2.cpp
+src/models/phi3.cpp
+src/models/plamo.cpp
+src/models/plamo2.cpp
+src/models/plamo3.cpp
+src/models/plm.cpp
+src/models/pockettts.cpp
+src/models/qwen.cpp
+src/models/qwen2.cpp
+src/models/qwen2moe.cpp
+src/models/qwen2vl.cpp
+src/models/qwen3vl.cpp
+src/models/qwen3vlmoe.cpp
+src/models/qwen4exp.cpp
+src/models/refact.cpp
+src/models/rnd1.cpp
+src/models/rwkv6.cpp
+src/models/rwkv6qwen2.cpp
+src/models/rwkv7.cpp
+src/models/seed-oss.cpp
+src/models/smallthinker.cpp
+src/models/smollm3.cpp
+src/models/spark2-5.cpp
+src/models/stablelm.cpp
+src/models/starcoder.cpp
+src/models/starcoder2.cpp
+src/models/t5.cpp
+src/models/talkie.cpp
+src/models/xverse.cpp

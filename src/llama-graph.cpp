@@ -1871,6 +1871,10 @@ void llm_graph_result::reset() {
     t_attn_dump_out.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_attn_dump_out.begin(), t_attn_dump_out.end(), nullptr);
 
+    for (auto & v : t_dump) {
+        v.assign(LLAMA_MAX_LAYERS + 1, nullptr);
+    }
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -1936,12 +1940,43 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
-            if (embeddings_layer_inp[il]) {
-                GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
-                ggml_set_output(t_layer_inp[il]);
+            if (!embeddings_layer_inp[il]) {
+                continue;
+            }
+
+            // A builder that does not fill this slot must not abort the graph
+            // build: the tap is simply absent, which report_missing_taps()
+            // explains and extract_taps() skips. Aborting here would turn a
+            // selectable tap into a crash on the ~110 builders that do not fill
+            // it (see tests/dump-layer-inp-allowlist.txt).
+            if (t_layer_inp[il] == nullptr) {
+                continue;
+            }
+
+            ggml_set_output(t_layer_inp[il]);
+        }
+    }
+
+    // Every tap the caller selected in cparams.dump. Marking from the spec
+    // rather than from the vectors keeps LAYER_INP working (it lives in
+    // t_layer_inp, not in t_dump) without relying on the legacy
+    // embeddings_layer_inp vector being set as well. A tap that the builder did
+    // not produce is skipped here and reported by the context instead.
+    if (params.cparams.dump.any()) {
+        for (size_t tap = 0; tap < (size_t) LLAMA_DUMP_TAP_COUNT; ++tap) {
+            for (int il = 0; il <= (int) LLAMA_MAX_LAYERS; ++il) {
+                if (!params.cparams.dump.get((enum llama_dump_tap) tap, il)) {
+                    continue;
+                }
+
+                ggml_tensor * tensor = get_dump((int) tap, il);
+                if (tensor != nullptr) {
+                    ggml_set_output(tensor);
+                }
             }
         }
     }
+
     for (auto * tensor : t_sampled) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
@@ -2070,6 +2105,48 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
     }
+}
+
+void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il, enum llama_dump_tap tap) const {
+    cb(cur, name, il);
+
+    if (tap == LLAMA_DUMP_TAP_NONE || tap == LLAMA_DUMP_TAP_COUNT || tap == LLAMA_DUMP_TAP_LAYER_INP) {
+        // LAYER_INP is not registered here: builders assign res->t_layer_inp[il]
+        // directly, and that slot predates this facility
+        return;
+    }
+
+    if (il < 0 || il > (int) LLAMA_MAX_LAYERS) {
+        return;
+    }
+
+    if (cur == nullptr || (int) tap < 0) {
+        return;
+    }
+
+    if (!cparams.dump.get(tap, il)) {
+        return;
+    }
+
+    auto & v = res->t_dump[tap];
+
+    if ((size_t) il >= v.size()) {
+        return;
+    }
+
+    // The width is derived from the tensor later, so a 3-D node would be
+    // silently mis-sized by the extraction. A builder-named tap is
+    // [row_width, n_tokens] by construction; refuse anything else loudly
+    // instead of producing a wrong-shaped row block.
+    if (cur->ne[2] != 1 || cur->ne[3] != 1) {
+        LLAMA_LOG_ERROR("%s: tap '%s' layer %d is [%" PRId64 ", %" PRId64 ", %" PRId64 ", %" PRId64 "] "
+                "but a tap must be 2-D [row_width, n_tokens]; not capturing it\n",
+                __func__, llama_dump_tap_name(tap), il,
+                cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+        return;
+    }
+
+    v[il] = cur;
 }
 
 
@@ -3318,7 +3395,18 @@ ggml_tensor * llm_graph_context::build_attn_bias_tail(
 }
 
 bool llm_graph_context::wants_kv_dump(int il) const {
-    return il >= 0 && il < (int) cparams.kv_dump_layers.size() && cparams.kv_dump_layers[il];
+    if (il < 0) {
+        return false;
+    }
+
+    if (il < (int) cparams.kv_dump_layers.size() && cparams.kv_dump_layers[il]) {
+        return true;
+    }
+
+    return cparams.dump.get(LLAMA_DUMP_TAP_K,         il) ||
+           cparams.dump.get(LLAMA_DUMP_TAP_V,         il) ||
+           cparams.dump.get(LLAMA_DUMP_TAP_Q,         il) ||
+           cparams.dump.get(LLAMA_DUMP_TAP_ATTN_OUT,  il);
 }
 
 void llm_graph_context::capture_kv_dump(
@@ -3371,12 +3459,27 @@ void llm_graph_context::capture_kv_dump(
     GGML_ASSERT((size_t) il < res->t_kv_dump_k.size());
     GGML_ASSERT((size_t) il < res->t_kv_dump_v.size());
 
-    res->t_kv_dump_k[il] = to_rows(k_cur, "K");
-    res->t_kv_dump_v[il] = to_rows(v_cur, "V");
+    // the legacy selection asks for both; the tap registry can ask for either
+    const bool legacy = il < (int) cparams.kv_dump_layers.size() && cparams.kv_dump_layers[il];
+
+    if (legacy || cparams.dump.get(LLAMA_DUMP_TAP_K, il)) {
+        res->t_kv_dump_k[il] = to_rows(k_cur, "K");
+        res->t_dump[LLAMA_DUMP_TAP_K][il] = res->t_kv_dump_k[il];
+    }
+
+    if (legacy || cparams.dump.get(LLAMA_DUMP_TAP_V, il)) {
+        res->t_kv_dump_v[il] = to_rows(v_cur, "V");
+        res->t_dump[LLAMA_DUMP_TAP_V][il] = res->t_kv_dump_v[il];
+    }
 }
 
 void llm_graph_context::capture_attn_dump_q(ggml_tensor * q_cur, int il, ggml_tensor * q_pre) const {
-    if (!cparams.attn_io_dump || !wants_kv_dump(il) || q_cur == nullptr || n_tokens <= 0) {
+    // the Q tap is selectable on its own; the legacy LLAMA_DUMP_ATTN_IO sink
+    // records it together with the K/V selection
+    const bool want = cparams.dump.get(LLAMA_DUMP_TAP_Q, il) ||
+            (cparams.attn_io_dump && wants_kv_dump(il));
+
+    if (!want || q_cur == nullptr || n_tokens <= 0) {
         return;
     }
 
@@ -3401,10 +3504,14 @@ void llm_graph_context::capture_attn_dump_q(ggml_tensor * q_cur, int il, ggml_te
 
     GGML_ASSERT((size_t) il < res->t_attn_dump_q.size());
     res->t_attn_dump_q[il] = rows;
+    res->t_dump[LLAMA_DUMP_TAP_Q][il] = rows;
 }
 
 void llm_graph_context::capture_attn_dump_out(ggml_tensor * out_stored, int il, ggml_tensor * out_model) const {
-    if (!cparams.attn_io_dump || !wants_kv_dump(il) || out_stored == nullptr || n_tokens <= 0) {
+    const bool want = cparams.dump.get(LLAMA_DUMP_TAP_ATTN_OUT, il) ||
+            (cparams.attn_io_dump && wants_kv_dump(il));
+
+    if (!want || out_stored == nullptr || n_tokens <= 0) {
         return;
     }
 
@@ -3434,6 +3541,7 @@ void llm_graph_context::capture_attn_dump_out(ggml_tensor * out_stored, int il, 
 
     GGML_ASSERT((size_t) il < res->t_attn_dump_out.size());
     res->t_attn_dump_out[il] = rows;
+    res->t_dump[LLAMA_DUMP_TAP_ATTN_OUT][il] = rows;
 }
 
 ggml_tensor * llm_graph_context::build_attn_mha(

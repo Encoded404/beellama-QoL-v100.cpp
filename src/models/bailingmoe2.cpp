@@ -110,7 +110,7 @@ llama_model_bailingmoe2::graph::graph(const llama_model & model, const llm_graph
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self_attention
         {
@@ -148,7 +148,7 @@ llama_model_bailingmoe2::graph::graph(const llama_model & model, const llm_graph
 
         // MoE branch
         cur = build_norm(sa_out, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if (static_cast<uint32_t>(il) < hparams.n_layer_dense_lead) {
             cur = build_ffn(cur,
@@ -188,7 +188,7 @@ llama_model_bailingmoe2::graph::graph(const llama_model & model, const llm_graph
         cur = ggml_add(ctx0, cur, sa_out);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

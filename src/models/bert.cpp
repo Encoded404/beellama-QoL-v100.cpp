@@ -159,7 +159,7 @@ llama_model_bert::graph::graph(const llama_model & model, const llm_graph_params
         }
 
         ggml_tensor * ffn_inp = cur;
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // feed-forward network
         if (hparams.moe_every_n_layers > 0 && il % hparams.moe_every_n_layers == 1) {

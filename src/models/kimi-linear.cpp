@@ -281,7 +281,7 @@ llama_model_kimi_linear::graph::graph(const llama_model & model, const llm_graph
 
         // Attention Norm
         cur = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         ggml_build_forward_expand(gf, cur);
 
@@ -492,11 +492,11 @@ llama_model_kimi_linear::graph::graph(const llama_model & model, const llm_graph
 
         // Residual
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // FFN Norm
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
             // Dense FFN layer
@@ -540,7 +540,7 @@ llama_model_kimi_linear::graph::graph(const llama_model & model, const llm_graph
         cur = ggml_add(ctx0, cur, ffn_inp);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

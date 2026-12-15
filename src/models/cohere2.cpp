@@ -74,7 +74,7 @@ llama_model_cohere2::graph::graph(const llama_model & model, const llm_graph_par
 
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
         ggml_tensor * ffn_inp = cur;
 
         // self-attention
@@ -132,7 +132,7 @@ llama_model_cohere2::graph::graph(const llama_model & model, const llm_graph_par
         cur = ggml_add(ctx0, cur, attn_out);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

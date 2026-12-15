@@ -99,13 +99,13 @@ llama_model_neo_bert::graph::graph(const llama_model & model, const llm_graph_pa
         cur = ggml_add(ctx0, cur, inpL);
 
         ggml_tensor * ffn_inp = cur;
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // pre-norm
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         // feed-forward network
         cur = build_ffn(cur,

@@ -164,7 +164,7 @@ llama_model_modern_bert::graph::graph(const llama_model & model, const llm_graph
             cur = build_norm(inpL,
                     model.layers[il].attn_norm, NULL,
                     LLM_NORM, il);
-            cb(cur, "attn_norm", il);
+            cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
         }
 
         // self attention
@@ -200,13 +200,13 @@ llama_model_modern_bert::graph::graph(const llama_model & model, const llm_graph
 
         // re-add the layer input
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-        cb(ffn_inp, "ffn_inp", il);
+        cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
         // attention layer norm
         cur = build_norm(ffn_inp,
                 model.layers[il].ffn_norm, NULL,
                 LLM_NORM, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         cur = build_ffn(cur,
                 model.layers[il].ffn_up,   NULL, NULL,
@@ -258,7 +258,7 @@ ggml_tensor * llama_model_modern_bert::graph::build_decision_head(
             const auto & layer = model.layers[il];
 
             ggml_tensor * cur = build_norm(inpL, layer.attn_norm, layer.attn_norm_b, LLM_NORM, il);
-            cb(cur, "attn_norm", il);
+            cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
             // no positional encoding in the head
             auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
@@ -274,10 +274,10 @@ ggml_tensor * llama_model_modern_bert::graph::build_decision_head(
             }
 
             ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
-            cb(ffn_inp, "ffn_inp", il);
+            cb(ffn_inp, "ffn_inp", il, LLAMA_DUMP_TAP_FFN_INP);
 
             cur = build_norm(ffn_inp, layer.ffn_norm, layer.ffn_norm_b, LLM_NORM, il);
-            cb(cur, "ffn_norm", il);
+            cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
             cur = build_ffn(cur,
                     layer.ffn_up,   layer.ffn_up_b,   NULL,

@@ -525,7 +525,7 @@ llama_model_hy_v4::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_hc_pre(inpL, model.layers[il].hc_attn_fn, model.layers[il].hc_attn_scale,
                 model.layers[il].hc_attn_base, &post, il);
         cur = build_norm(cur, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_norm", il);
+        cb(cur, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         cur = is_dsa
             ? build_attention_dsa(model, inp_attn_dsa, cur, inp_pos, &last_top_k, kq_scale, il)
@@ -538,7 +538,7 @@ llama_model_hy_v4::graph::graph(const llama_model & model, const llm_graph_param
         cur = build_hc_pre(inpL, model.layers[il].hc_ffn_fn, model.layers[il].hc_ffn_scale,
                 model.layers[il].hc_ffn_base, &post, il);
         cur = build_norm(cur, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
         const auto & layer = model.layers[il];
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
@@ -576,7 +576,7 @@ llama_model_hy_v4::graph::graph(const llama_model & model, const llm_graph_param
         }
 
         inpL = build_hc_post(cur, residual, post, il);
-        cb(inpL, "l_out", il);
+        cb(inpL, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
     }
 
     // prune to the requested output rows once, after all HC streams are done

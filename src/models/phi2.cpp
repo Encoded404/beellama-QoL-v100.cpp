@@ -68,7 +68,7 @@ llama_model_phi2::graph::graph(const llama_model & model, const llm_graph_params
                 model.layers[il].attn_norm,
                 model.layers[il].attn_norm_b,
                 LLM_NORM, il);
-        cb(attn_norm_output, "attn_norm", il);
+        cb(attn_norm_output, "attn_norm", il, LLAMA_DUMP_TAP_ATTN_NORM);
 
         // self-attention
         {
@@ -117,7 +117,7 @@ llama_model_phi2::graph::graph(const llama_model & model, const llm_graph_params
         cur = ggml_add(ctx0, cur, inpL);
 
         cur = build_cvec(cur, il);
-        cb(cur, "l_out", il);
+        cb(cur, "l_out", il, LLAMA_DUMP_TAP_L_OUT);
 
         // input for next layer
         inpL = cur;

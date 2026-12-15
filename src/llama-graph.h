@@ -12,6 +12,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <array>
 #include <unordered_map>
 
 struct ggml_cgraph;
@@ -997,7 +998,11 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_raw    == other.cparams.embeddings_nextn_raw    &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.embeddings_layer_inp    == other.cparams.embeddings_layer_inp    &&
             cparams.kv_dump_layers          == other.cparams.kv_dump_layers          &&
+            cparams.kv_dump_pre_rotation    == other.cparams.kv_dump_pre_rotation    &&
+            cparams.attn_io_dump            == other.cparams.attn_io_dump            &&
+            cparams.dump.generation         == other.cparams.dump.generation         &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -1082,6 +1087,43 @@ public:
     // (Q) and the same shape for the attention output before the output projection
     std::vector<ggml_tensor *> t_attn_dump_q;
     std::vector<ggml_tensor *> t_attn_dump_out;
+
+    // Every activation tap the builder produced, indexed by [tap][layer]. Null
+    // when the builder did not produce that tap for that layer. Only the
+    // (tap, layer) pairs selected in cparams.dump are filled, so the default
+    // graph is untouched.
+    std::array<std::vector<ggml_tensor *>, LLAMA_DUMP_TAP_COUNT> t_dump;
+
+    // Tensor of a tap, or nullptr when the builder did not produce it.
+    // LAYER_INP keeps its long-standing slot so that the existing
+    // llama_set_embeddings_layer_inp() API and its il == n_layer() case keep
+    // working unchanged.
+    ggml_tensor * get_dump(int tap, int il) const {
+        if (il < 0 || il > (int) LLAMA_MAX_LAYERS) {
+            return nullptr;
+        }
+
+        if (tap == LLAMA_DUMP_TAP_LAYER_INP) {
+            return (size_t) il < t_layer_inp.size() ? t_layer_inp[il] : nullptr;
+        }
+
+        if (tap < 0 || tap >= (int) LLAMA_DUMP_TAP_COUNT) {
+            return nullptr;
+        }
+
+        const auto & v = t_dump[tap];
+
+        return (size_t) il < v.size() ? v[il] : nullptr;
+    }
+
+    // Per-token row width of a tap. Every tap tensor is a 2-D
+    // [row_width, n_tokens] node, so this is just ne[0]. Zero when the tap was
+    // not produced.
+    uint32_t get_dump_width(int tap, int il) const {
+        const ggml_tensor * t = get_dump(tap, il);
+
+        return t != nullptr ? (uint32_t) t->ne[0] : 0;
+    }
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1193,6 +1235,16 @@ struct llm_graph_context {
     virtual ~llm_graph_context() = default;
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
+
+    // Named graph callback that also registers `cur` as the activation tap
+    // `tap` for layer `il`. Semantic registration, never a name match: duplicate
+    // and near-duplicate names (ffn_norm_1/ffn_norm_2, ffn_norm_exps,
+    // mtp_ffn_norm) mean the name cannot identify the tap.
+    //
+    // No default argument on purpose: the extra parameter must be written at
+    // every call site that wants a tap, and the compiler then has to pick the
+    // 3-argument overload everywhere else.
+    void cb(ggml_tensor * cur, const char * name, int il, enum llama_dump_tap tap) const;
 
     //
     // common
