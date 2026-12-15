@@ -5531,8 +5531,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_TAPS"));
     add_opt(common_arg(
         {"--taps-dtype", "--dump-taps-dtype"}, "SPEC",
-        "per-tap dtype for --taps: tap=f32 or tap=f16 (default: f32)\n"
-        "  example: --taps-dtype ffn_norm=f16,k=f16",
+        "per-tap dtype for --taps: tap=f32, tap=f16 or tap=i8 (default: f32)\n"
+        "  example: --taps-dtype ffn_norm=i8,k=f16\n"
+        "  i8 is per-token symmetric int8: one f32 scale per token, stored as\n"
+        "  <tap>_<il>_scales, so a value array dequantizes as q * scale[row]",
         [](common_params & params, const std::string & value) {
             params.dump_taps_dtype = value;
         }
@@ -5553,9 +5555,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_EMBEDDING, LLAMA_EXAMPLE_DUMP}).set_env("LLAMA_ARG_DUMP_FFN_NORM"));
     add_opt(common_arg(
-        {"--dump-ffn-norm-dtype"}, "{f32,f16}",
+        {"--dump-ffn-norm-dtype"}, "{f32,f16,i8}",
         string_format("dtype for the --dump-ffn-norm arrays (default: %s)\n"
-            "  alias for --taps-dtype ffn_norm=...",
+            "  alias for --taps-dtype ffn_norm=...\n"
+            "  i8 is per-token symmetric int8: one f32 scale per token, stored as\n"
+            "  ffn_norm_<il>_scales, so a value array dequantizes as q * scale[row]",
             params.dump_ffn_norm_dtype.empty() ? "f32" : params.dump_ffn_norm_dtype.c_str()),
         [](common_params & params, const std::string & value) {
             params.dump_ffn_norm_dtype = value;

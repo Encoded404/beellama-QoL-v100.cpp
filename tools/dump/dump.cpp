@@ -421,11 +421,22 @@ int main(int argc, char ** argv) {
             break;
         }
 
-        if (result.ctx_bytes > params.dump_max_doc_bytes) {
-            LOG_ERR("%s: '%s': the tap host buffer alone is %zu bytes, over --max-doc-bytes %zu\n",
-                    __func__, label.c_str(), result.ctx_bytes, params.dump_max_doc_bytes);
-            rc = 1;
-            break;
+        // --max-doc-bytes is a per-document *output* budget, so estimate the
+        // archive from the row widths and the token count. The context host
+        // buffer is a different quantity: it scales with -b, not with the
+        // document, and is covered by --max-ctx-bytes.
+        if (params.dump_max_doc_bytes != 0) {
+            std::vector<dump_array> arrays;
+            dump_slots_to_arrays(result.slots, arrays);
+
+            const size_t projected = dump_estimate_bytes(params.dump_taps_format.empty() ? "safetensors" : params.dump_taps_format, arrays);
+
+            if (projected > params.dump_max_doc_bytes) {
+                LOG_ERR("%s: '%s': the output would be ~%zu bytes, over --max-doc-bytes %zu\n",
+                        __func__, label.c_str(), projected, params.dump_max_doc_bytes);
+                rc = 1;
+                break;
+            }
         }
 
         std::string path;

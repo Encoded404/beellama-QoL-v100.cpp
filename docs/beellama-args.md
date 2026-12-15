@@ -549,9 +549,9 @@ The per-token activation dump is one facility with one selection, shared by
 | option | tool | meaning |
 | --- | --- | --- |
 | `--taps SPEC` / `--dump-taps SPEC` | both | comma-separated `name[:layers][=dtype]`. names: `layer_inp`, `attn_norm`, `q`, `k`, `v`, `attn_out`, `ffn_inp`, `ffn_norm`, `ffn_norm_exps`, `ffn_out`, `l_out`. layers: `all` (default), `none`, `N`, `N-M`, `N+N+…`; `layer_inp` also accepts `n_layer` |
-| `--taps-dtype SPEC` / `--dump-taps-dtype SPEC` | both | per-tap dtype, `tap=f32|f16` (default `f32`) |
+| `--taps-dtype SPEC` / `--dump-taps-dtype SPEC` | both | per-tap dtype, `tap=f32|f16|i8` (default `f32`) |
 | `--dump-ffn-norm` | both | alias of `--taps ffn_norm:all`: one `ffn_norm_<il>` array of `(n_tokens, n_embd)` per layer, plus `ffn_norm_layers` and `ffn_norm_meta` |
-| `--dump-ffn-norm-dtype {f32,f16}` | both | alias of `--taps-dtype ffn_norm=…` (default `f32`) |
+| `--dump-ffn-norm-dtype {f32,f16,i8}` | both | alias of `--taps-dtype ffn_norm=…` (default `f32`) |
 | `--allow-missing` | both | skip a tap the architecture does not produce instead of failing. The skip is left out of the archive, never padded |
 | `--max-ctx-bytes N` | both | cap on the context-side tap memory; `0` (default) is unlimited. Checked in `graph_reserve()` before the scheduler allocates and in `output_reserve()` |
 | `--max-doc-bytes N` | both | per-document output budget (default 8 GiB) |
@@ -562,7 +562,14 @@ The per-token activation dump is one facility with one selection, shared by
 The tap arrays are `<tap>_<il>` (`(n_tokens, row_width)`), `<tap>_layers`
 (ascending) and `<tap>_meta` (`[version, row_width, n_ubatches, flags]`, flags
 bit 0 = the document spanned more than one ubatch). K/V keep the short
-`k_<il>`/`v_<il>` names. `--dump-kv-layers` keeps its `k_l<il>`/`v_l<il>`,
+`k_<il>`/`v_<il>` names.
+
+`i8` is per-token symmetric int8: `s = max|x|/127`, `q = round(x/s)` in
+`[-127, 127]`, one f32 scale per token in `<tap>_<il>_scales`, so a value array
+dequantizes as `q.astype(f32) * scale[row]`. Rounding is half-to-even (as
+`np.round`), and an all-zero row is stored with `scale = 0`. Measured relative L2
+against the f32 dump is 0.94-1.54 % per layer, at 1 byte per value plus 4 bytes
+per token. `--dump-kv-layers` keeps its `k_l<il>`/`v_l<il>`,
 `kv_layers` and `kv_basis` arrays and now feeds the same registry.
 
 With no tap selected nothing changes on the default path: no graph output, no

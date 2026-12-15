@@ -56,7 +56,9 @@ bool parse_int(const std::string & s, int32_t & out) {
 }
 
 bool parse_dtype(const std::string & s, std::string & out) {
-    if (s == "f32" || s == "f16") {
+    // i8 is per-token symmetric int8 with a separate f32 scale array; see
+    // dump_f32_to_i8_row()
+    if (s == "f32" || s == "f16" || s == "i8") {
         out = s;
         return true;
     }
@@ -94,7 +96,7 @@ bool dump_parse_taps(const std::string & spec, int32_t n_layer,
         const size_t eq = entry.find('=');
         if (eq != std::string::npos) {
             if (!parse_dtype(trim(entry.substr(eq + 1)), dtype)) {
-                err = "--taps: '" + raw_entry + "': dtype must be f32 or f16";
+                err = "--taps: '" + raw_entry + "': dtype must be f32, f16 or i8";
                 return false;
             }
             entry = trim(entry.substr(0, eq));
@@ -214,7 +216,7 @@ bool dump_parse_tap_dtypes(const std::string & spec, std::vector<dump_tap_entry>
 
         const size_t eq = raw.find('=');
         if (eq == std::string::npos) {
-            err = "--taps-dtype: '" + raw + "' must be tap=f32 or tap=f16";
+            err = "--taps-dtype: '" + raw + "' must be tap=f32, tap=f16 or tap=i8";
             return false;
         }
 
@@ -222,7 +224,7 @@ bool dump_parse_tap_dtypes(const std::string & spec, std::vector<dump_tap_entry>
 
         std::string dtype;
         if (!parse_dtype(trim(raw.substr(eq + 1)), dtype)) {
-            err = "--taps-dtype: '" + raw + "': dtype must be f32 or f16";
+            err = "--taps-dtype: '" + raw + "': dtype must be f32, f16 or i8";
             return false;
         }
 
@@ -272,7 +274,10 @@ const char * dump_taps_cli_help() {
         "                                   layers: all (default), none, N, N-M, N+N+... (layer_inp also\n"
         "                                   accepts n_layer, the output of the last layer).\n"
         "                                   example: --taps ffn_norm:all=f16,layer_inp:0,attn_norm:0-3\n"
-        "  --taps-dtype SPEC                per-tap dtype override, tap=f32|f16 (default f32)\n"
+        "  --taps-dtype SPEC                per-tap dtype override, tap=f32|f16|i8 (default f32)\n"
+        "                                   i8 is per-token symmetric int8: one f32 scale per token,\n"
+        "                                   written as <tap>_<il>_scales, and the values dequantize\n"
+        "                                   as q.astype(f32) * scale\n"
         "  --allow-missing                  skip taps the architecture does not produce instead of failing\n"
         "  --max-ctx-bytes N                cap on the context-side tap memory (0 = unlimited)\n"
         "  --max-doc-bytes N                per-document output budget in bytes (default 8 GiB)\n";

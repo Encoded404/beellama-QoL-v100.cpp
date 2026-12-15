@@ -34,6 +34,7 @@ dimension and keeps its own path (`--dump-hidden`, `llama_set_embeddings_nextn`)
 
 ```
 --taps ffn_norm:all
+--taps ffn_norm:all=i8
 --taps ffn_norm:all=f16,layer_inp:0,attn_norm:0-3
 --taps k:all,v:all --taps-dtype k=f16,v=f16
 --taps k:0+2+4,layer_inp:0
@@ -54,7 +55,8 @@ dtype  := f32 | f16
 
 `--dump-ffn-norm` is a thin alias of `--taps ffn_norm:all`, and
 `--dump-ffn-norm-dtype` of `--taps-dtype ffn_norm=…`. The alias exists because
-the FFN-norm capture is the common case; both produce byte-identical output.
+the FFN-norm capture is the common case; both produce byte-identical output, and
+both accept `f32`, `f16` and `i8`.
 
 ### Archive layout
 
@@ -62,9 +64,40 @@ Taps are written as:
 
 | entry | dtype | shape |
 | --- | --- | --- |
-| `<tap>_<il>` | `<f4` / `<f2` | `(n_tokens, row_width)` |
+| `<tap>_<il>` | `<f4` / `<f2` / `\|i1` | `(n_tokens, row_width)` |
+| `<tap>_<il>_scales` | `<f4` | `(n_tokens,)`, present only when the dtype is `i8` |
 | `<tap>_layers` | `<i4` | `(n_layers_captured,)`, ascending |
 | `<tap>_meta` | `<i4` | `(4,)` = `[version=1, row_width, n_ubatches, flags]` |
+
+### Per-token int8
+
+`i8` stores each row of `row_width` values as signed bytes with **one f32 scale
+per token**, the cheapest of the dtypes:
+
+```
+s      = max|x| / 127          one scale for the whole row
+q[i]   = round(x[i] / s)       clamped to [-127, 127]
+x_hat  = q[i] * s
+```
+
+The values are written as `<tap>_<il>` (`|i1`) and the scales as
+`<tap>_<il>_scales` (`<f4`, one per token), so a reader dequantizes with
+
+```python
+q = d["ffn_norm_12"]; s = d["ffn_norm_12_scales"]
+x = q.astype(np.float32) * s[:, None]
+```
+
+Rounding is **half-to-even**, the same tie-breaking `np.round` uses, so this
+reproduces the encoder exactly. A row that is entirely zero has no range and is
+stored as `scale = 0` with zero quants; a reader must not divide by that scale.
+
+Accuracy, measured over a corpus against the f32 dump: relative L2 of
+`0.94 % - 1.54 %` per layer, against the bound `(max|x|/rms(x)) / (127*sqrt(12))`.
+That is ~55x the error of `f16` at half the bytes, and ~1.7x the error of a
+per-32-value scale (ggml's `q8_0` layout) for 5 % fewer bytes. The two are close
+enough that either is defensible; `i8` wins when the consumer expects one scale
+per token.
 
 `flags` bit 0 is set when the document was split over more than one ubatch, i.e.
 when its rows come from more than one graph evaluation. `n_ubatches` is the sum

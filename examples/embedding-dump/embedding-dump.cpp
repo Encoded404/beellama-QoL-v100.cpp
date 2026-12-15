@@ -418,6 +418,24 @@ static bool add_float_array(
         return true;
     }
 
+    if (dtype == "i8") {
+        // per-token symmetric int8, one f32 scale per row. The encoder is shared
+        // with common/dump-io so both tools define the format in one place.
+        std::vector<int8_t> qs(n);
+        std::vector<float>  scales(n_rows);
+
+        for (int64_t r = 0; r < n_rows; ++r) {
+            dump_f32_to_i8_row(data + r*n_per_row, qs.data() + r*n_per_row, n_per_row, &scales[r]);
+        }
+
+        entries.push_back({ name,
+                make_npy("|i1", { n_rows, n_per_row }, qs.data(), qs.size()) });
+        entries.push_back({ name + "_scales",
+                make_npy("<f4", { n_rows }, scales.data(), scales.size()*sizeof(float)) });
+
+        return true;
+    }
+
     if (dtype == "f16") {
         std::vector<ggml_fp16_t> half(n);
         ggml_fp32_to_fp16_row(data, half.data(), n);
@@ -426,6 +444,14 @@ static bool add_float_array(
                 make_npy("<f2", { n_rows, n_per_row }, half.data(), half.size()*sizeof(ggml_fp16_t)) });
 
         return true;
+    }
+
+    if (dtype != "f32") {
+        // never fall through to f32 for an unknown dtype: the archive would look
+        // complete while storing something other than what was asked for
+        LOG_ERR("%s: '%s': unknown dtype '%s' (expected f32, f16, i8 or q8_0)\n",
+                __func__, name.c_str(), dtype.c_str());
+        return false;
     }
 
     entries.push_back({ name,
@@ -1555,10 +1581,66 @@ static bool add_target_arrays(
     return true;
 }
 
-// Does this npz already carry every array the current options would write?
+// One array a resumed run needs: its name and, when the caller can pin it, the
+// dtype it must be stored as. An empty dtype accepts any.
+struct required_entry {
+    std::string name;
+    std::string dtype;
+};
+
+// The npy descr a dtype is stored as. Mirrors dump-io's npy_descr().
+static const char * npy_descr_for(const std::string & dtype) {
+    if (dtype == "f16") { return "<f2"; }
+    if (dtype == "i32") { return "<i4"; }
+    if (dtype == "i8")  { return "|i1"; }
+    if (dtype == "f32") { return "<f4"; }
+    return nullptr;
+}
+
+// Read the 'descr' field out of the npy preamble that starts at `off`.
+static bool npy_descr_at(FILE * f, long off, std::string & descr) {
+    char buf[256];
+
+    if (fseek(f, off, SEEK_SET) != 0) {
+        return false;
+    }
+
+    const size_t n = fread(buf, 1, sizeof(buf), f);
+
+    if (n < 12) {
+        return false;
+    }
+
+    // the dict is ascii; 'NUMPY' + version + u16 length precede it
+    const std::string head(buf, n);
+    const size_t at = head.find("'descr': ");
+
+    if (at == std::string::npos) {
+        return false;
+    }
+
+    const size_t q0 = head.find('\'', at + 9);
+    if (q0 == std::string::npos) {
+        return false;
+    }
+
+    const size_t q1 = head.find('\'', q0 + 1);
+    if (q1 == std::string::npos) {
+        return false;
+    }
+
+    descr = head.substr(q0 + 1, q1 - q0 - 1);
+    return true;
+}
+
+// Does this npz already carry every array the current options would write, with
+// the dtype they would write it as?
+//
 // --skip-existing used to check the file name alone, so resuming with different
-// options left a directory mixing two array sets with no marker saying so.
-static bool npz_has_entries(const std::string & path, const std::vector<std::string> & names) {
+// options left a directory that mixed two array sets with nothing saying so. The
+// dtype matters for the same reason: an i8 tap array and an f16 one have the same
+// key, and an i8 array is only usable together with its scales.
+static bool npz_has_entries(const std::string & path, const std::vector<required_entry> & entries) {
     FILE * f = fopen(path.c_str(), "rb");
     if (f == nullptr) {
         return false;
@@ -1572,7 +1654,9 @@ static bool npz_has_entries(const std::string & path, const std::vector<std::str
             const uint32_t cd_offset = (uint32_t) (eocd[16] | (eocd[17] << 8) | (eocd[18] << 16) | ((uint32_t) eocd[19] << 24));
 
             if (fseek(f, (long) cd_offset, SEEK_SET) == 0) {
-                std::vector<std::string> present;
+                // name -> offset of its local header, so the npy preamble can be
+                // read from the entry's data
+                std::vector<std::pair<std::string, long>> present;
                 present.reserve(n_entries);
                 bool parsed = true;
                 for (uint16_t i = 0; i < n_entries; ++i) {
@@ -1581,6 +1665,7 @@ static bool npz_has_entries(const std::string & path, const std::vector<std::str
                     const uint16_t fnlen = (uint16_t) (h[28] | (h[29] << 8));
                     const uint16_t extlen = (uint16_t) (h[30] | (h[31] << 8));
                     const uint16_t cmtlen = (uint16_t) (h[32] | (h[33] << 8));
+                    const uint32_t local = (uint32_t) (h[42] | (h[43] << 8) | (h[44] << 16) | ((uint32_t) h[45] << 24));
                     std::string name(fnlen, '\0');
                     if (fnlen && fread(&name[0], 1, fnlen, f) != fnlen) { parsed = false; break; }
                     if (extlen && fseek(f, extlen, SEEK_CUR) != 0) { parsed = false; break; }
@@ -1588,13 +1673,39 @@ static bool npz_has_entries(const std::string & path, const std::vector<std::str
                     if (name.size() > 4 && name.compare(name.size() - 4, 4, ".npy") == 0) {
                         name.resize(name.size() - 4);
                     }
-                    present.push_back(name);
+                    // 0xffffffff means the real offset is in a zip64 extra field;
+                    // a 4 GiB+ entry is not a case --skip-existing has to verify
+                    present.emplace_back(name, local == 0xffffffffu ? -1 : (long) local);
                 }
 
                 if (parsed) {
                     ok = true;
-                    for (const auto & want : names) {
-                        if (std::find(present.begin(), present.end(), want) == present.end()) {
+                    for (const auto & want : entries) {
+                        const auto it = std::find_if(present.begin(), present.end(),
+                                [&](const std::pair<std::string, long> & p) { return p.first == want.name; });
+
+                        if (it == present.end()) {
+                            ok = false;
+                            break;
+                        }
+
+                        const char * descr = npy_descr_for(want.dtype);
+                        if (descr == nullptr || it->second < 0) {
+                            continue;
+                        }
+
+                        // the local header's name and extra lengths give the data offset
+                        uint8_t lh[30];
+                        if (fseek(f, it->second, SEEK_SET) != 0 || fread(lh, 1, sizeof(lh), f) != sizeof(lh)) {
+                            ok = false;
+                            break;
+                        }
+
+                        const uint16_t lfnlen = (uint16_t) (lh[26] | (lh[27] << 8));
+                        const uint16_t lext   = (uint16_t) (lh[28] | (lh[29] << 8));
+
+                        std::string got;
+                        if (!npy_descr_at(f, it->second + 30 + lfnlen + lext, got) || got != descr) {
                             ok = false;
                             break;
                         }
@@ -1919,7 +2030,7 @@ int main(int argc, char ** argv) {
                 }
 
                 ++n_widths;
-                n_per_token += (size_t) width * (e.dtype == "f16" ? 2 : 4);
+                n_per_token += (size_t) width * dump_dtype_size(e.dtype) + (e.dtype == "i8" ? 4 : 0);
                 n_batch_b   += (size_t) width * 4;
             }
 
@@ -2020,40 +2131,50 @@ int main(int argc, char ** argv) {
     // every array this run would write into a document. --skip-existing checks
     // these rather than the file name, so resuming with different options cannot
     // leave a directory that mixes two array sets with nothing saying so.
-    std::vector<std::string> required_entries = { "input_ids", "labels" };
+    std::vector<required_entry> required_entries = { { "input_ids", "i32" }, { "labels", "i32" } };
     if (params.dump_format == "roles" || params.dump_format == "turns") {
-        required_entries.push_back("roles");
+        required_entries.push_back({ "roles", "i32" });
     }
     if (params.dump_format == "turns") {
-        required_entries.push_back("turn_id");
+        required_entries.push_back({ "turn_id", "i32" });
     }
     if (params.dump_hidden) {
-        required_entries.push_back("hidden");
+        required_entries.push_back({ "hidden", hidden_dtype });
     }
     if (!kv_layers.empty()) {
-        required_entries.push_back("kv_layers");
-        required_entries.push_back("kv_basis");
+        required_entries.push_back({ "kv_layers", "i32" });
+        required_entries.push_back({ "kv_basis", "i32" });
         for (int32_t il : kv_layers) {
             // v_l is absent for a K-only layer, so only the K side is required
-            required_entries.push_back("k_l" + std::to_string(il));
+            required_entries.push_back({ "k_l" + std::to_string(il), params.dump_dtype });
         }
     }
     for (const auto & e : tap_entries) {
-        required_entries.push_back(dump_tap_array_name(e.tap, e.layer));
+        const std::string name = dump_tap_array_name(e.tap, e.layer);
+
+        required_entries.push_back({ name, e.dtype });
+
+        // an i8 array is only usable with its scales, so a document written for
+        // another dtype is incomplete rather than merely different
+        if (e.dtype == "i8") {
+            required_entries.push_back({ name + "_scales", "f32" });
+        }
     }
     if (params.dump_targets) {
+        // the target arrays keep a name-only check: their dtypes move with
+        // --target-probs-dtype and were never pinned here
         for (const char * name : { "target_meta", "target_counts", "target_lse",
                                    "target_ids", "target_probs", "target_table",
                                    "target_prob_meta", "target_sel_meta" }) {
-            required_entries.push_back(name);
+            required_entries.push_back({ name, "" });
         }
         if (params.target_ce) {
-            required_entries.push_back("target_ce_mask");
-            required_entries.push_back("target_ce");
+            required_entries.push_back({ "target_ce_mask", "" });
+            required_entries.push_back({ "target_ce", "" });
         }
         if (target_tail_n > 0) {
-            required_entries.push_back("target_tail_meta");
-            required_entries.push_back("target_tail_poly");
+            required_entries.push_back({ "target_tail_meta", "" });
+            required_entries.push_back({ "target_tail_poly", "" });
         }
     }
 
@@ -2162,7 +2283,8 @@ int main(int argc, char ** argv) {
                     continue;
                 }
 
-                projected += (size_t) width * tokens.size() * (e.dtype == "f16" ? 2 : 4);
+                projected += (size_t) width * tokens.size() * dump_dtype_size(e.dtype) +
+                             (e.dtype == "i8" ? tokens.size()*sizeof(float) : 0);
             }
 
             if (projected > params.dump_max_doc_bytes) {

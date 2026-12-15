@@ -262,6 +262,109 @@ def test_ffn_norm_is_the_ffn_input(embed: Path, model: Path, corpus: Path, work:
                       f"(max abs error {err:.3e})")
 
 
+def test_i8(embed: Path, model: Path, corpus: Path, work: Path, ref: dict) -> None:
+    """
+    Per-token int8: one f32 scale per token, values as |i1, and the pair
+    dequantizes within the quantization bound.
+
+    The interesting property is that the scale is exactly max|x|/127 of the
+    *same* row the f32 run stored, so the encoder is reconstructible from the
+    reference dump rather than merely self-consistent.
+    """
+    out = work / "i8"
+    proc = dump_embed(embed, model, corpus, out,
+                      ["--dump-kv-layers", "none", "--dump-ffn-norm", "--dump-ffn-norm-dtype", "i8"])
+    check_eq(proc.returncode, 0, f"--dump-ffn-norm-dtype i8 succeeded (stderr: {proc.stderr[-300:]})")
+
+    files = sorted(out.glob("*.npz"))
+    check_eq(len(files), len(CORPUS), "i8: one archive per document")
+
+    if not files:
+        return
+
+    got = arrays(files[0])
+
+    n_tokens = len(got["input_ids"])
+    n_embd   = got["ffn_norm_0"].shape[1] if "ffn_norm_0" in got else ref["ffn_norm_0"].shape[1]
+
+    for key in ref:
+        if not key.startswith("ffn_norm_") or key.endswith(("_meta", "_layers")):
+            continue
+
+        check(key in got, f"i8: {key} is present")
+        if key not in got:
+            continue
+
+        q      = got[key]
+        scales = got[key + "_scales"]
+
+        check_eq(q.dtype, np.int8, f"i8: {key} is int8")
+        check_eq(scales.dtype, np.float32, f"i8: {key}_scales is float32")
+        check_eq(q.shape, (n_tokens, n_embd), f"i8: {key} is (n_tokens, n_embd)")
+        check_eq(scales.shape, (n_tokens,), f"i8: {key}_scales is one per token")
+
+        x = ref[key]
+        want_scales = np.abs(x).max(axis=1)/127.0
+
+        check(np.allclose(scales, want_scales, rtol=1e-5, atol=1e-9),
+              f"i8: {key}_scales is exactly max|x|/127 of the reference row")
+
+        xh = q.astype(np.float32)*scales[:, None]
+        step = np.where(scales == 0, 0.0, scales)
+
+        check(np.all(np.abs(x - xh) <= step[:, None]/2 + 1e-5),
+              f"i8: {key} reconstructs within half a step on every value")
+
+        rel = float(np.linalg.norm(x - xh)/np.linalg.norm(x))
+        check(rel < 0.05, f"i8: {key} relative L2 error is {rel*100:.2f}% (under 5%)")
+
+    # the quants are computed from the same f32 rows, so chunking cannot change them
+    out_chunked = work / "i8-chunked"
+    proc = dump_embed(embed, model, corpus, out_chunked,
+                      ["--dump-kv-layers", "none", "--dump-ffn-norm", "--dump-ffn-norm-dtype", "i8",
+                       "-b", "64", "-ub", "8"])
+    check_eq(proc.returncode, 0, "i8: the multi-ubatch run succeeded")
+
+    chunked_files = sorted(out_chunked.glob("*.npz"))
+    if chunked_files:
+        chunked = arrays(chunked_files[0])
+
+        for key in ref:
+            if not key.startswith("ffn_norm_") or key.endswith(("_meta", "_layers")):
+                continue
+            if key not in chunked:
+                continue
+
+            check(np.array_equal(chunked[key], got[key]),
+                  f"i8: {key} quants are identical across ubatch splits")
+            check(np.array_equal(chunked[key + "_scales"], got[key + "_scales"]),
+                  f"i8: {key}_scales are identical across ubatch splits")
+
+    # the generic spec form, and the per-tap dtype override, agree
+    out_spec = work / "i8-spec"
+    proc = dump_embed(embed, model, corpus, out_spec,
+                      ["--dump-kv-layers", "none", "--dump-taps", "ffn_norm:all",
+                       "--dump-taps-dtype", "ffn_norm=i8"])
+    check_eq(proc.returncode, 0, "--dump-taps-dtype ffn_norm=i8 succeeded")
+
+    spec_files = sorted(out_spec.glob("*.npz"))
+    if spec_files:
+        spec = arrays(spec_files[0])
+        check(np.array_equal(spec["ffn_norm_0"], got["ffn_norm_0"]),
+              "i8: --taps-dtype ffn_norm=i8 matches the --dump-ffn-norm-dtype alias")
+
+    # an i8 document must not satisfy a resume that asks for floats, and the
+    # reverse: the scales array is what makes the i8 form complete
+    proc = dump_embed(embed, model, corpus, out,
+                      ["--dump-kv-layers", "none", "--dump-ffn-norm", "--dump-ffn-norm-dtype", "f16",
+                       "--skip-existing"])
+    check_eq(proc.returncode, 0, "i8: resuming the same directory with f16 succeeded")
+
+    resumed = arrays(sorted(out.glob("*.npz"))[0])
+    check_eq(resumed["ffn_norm_0"].dtype, np.float16,
+             "i8: --skip-existing re-dumps a document whose arrays are the wrong dtype")
+
+
 def test_errors(embed: Path, model: Path, corpus: Path, work: Path) -> None:
     # unknown tap name
     proc = dump_embed(embed, model, corpus, work / "err-name",
@@ -424,6 +527,7 @@ def main() -> int:
         test_alias(embed, model, corpus, work, ref)
         test_dtype(embed, model, corpus, work, ref)
         test_ffn_norm_is_the_ffn_input(embed, model, corpus, work)
+        test_i8(embed, model, corpus, work, ref)
         test_errors(embed, model, corpus, work)
         test_skip_existing(embed, model, corpus, work)
         test_combination(embed, model, corpus, work, n_layer)

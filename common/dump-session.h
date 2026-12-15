@@ -63,8 +63,14 @@ bool dump_slots_drain(
         bool allow_missing,
         std::string & err);
 
-// The arrays for one captured document: one entry per produced slot plus the
-// rows, ready for a dump_writer. Pointers stay valid while `slots` lives.
+// Archive key of a slot's per-token int8 scale array ("<name>_scales"), or "" when
+// the slot is stored as floats. A consumer that checks completeness or prints a
+// manifest needs the same spelling the writer used.
+std::string dump_slot_scale_name(const dump_tap_slot & slot);
+
+// The arrays for one captured document: one or two entries per produced slot (a
+// value array and, for i8, its scales) plus the rows, ready for a dump_writer.
+// Pointers stay valid while `slots` lives.
 void dump_slots_to_arrays(const std::vector<dump_tap_slot> & slots, std::vector<dump_array> & arrays);
 
 // Write a fully captured document to `path` in `format`. Uses the streaming

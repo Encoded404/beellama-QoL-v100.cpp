@@ -26,6 +26,13 @@ static void check(bool cond, const std::string & what) {
     }
 }
 
+static void check_i8(int got, int want, const std::string & what) {
+    if (got != want) {
+        fprintf(stderr, "FAIL: %s (got %d, want %d)\n", what.c_str(), got, want);
+        ++g_failures;
+    }
+}
+
 static void check_eq(size_t got, size_t want, const std::string & what) {
     if (got != want) {
         fprintf(stderr, "FAIL: %s (got %zu, want %zu)\n", what.c_str(), got, want);
@@ -160,6 +167,135 @@ int main(int argc, char ** argv) {
 
         check(memcmp(ours.data(), theirs.data(), src.size()*2) == 0,
                 "dump_f32_to_f16 matches ggml_fp32_to_fp16_row");
+    }
+
+    // ---- per-token int8: scale, rounding, zero rows, clamp
+    {
+        // amax = 1 gives s = 1/127, so the quants are the values times 127
+        const float s_ref = 1.0f/127.0f;
+        std::vector<float> row = { 1.0f, -1.0f, 0.0f, 0.25f, 62.5f/127.0f, 63.5f/127.0f, -62.5f/127.0f };
+
+        std::vector<int8_t> q(row.size());
+        float scale = 0.0f;
+
+        dump_f32_to_i8_row(row.data(), q.data(), (int64_t) row.size(), &scale);
+
+        check(fabsf(scale - s_ref) < 1e-9f, "i8: the scale is max|x| / 127");
+        check_i8(q[0],  127, "i8: +max quantizes to +127");
+        check_i8(q[1], -127, "i8: -max quantizes to -127");
+        check_i8(q[2],    0, "i8: zero quantizes to 0");
+        check_i8(q[3],   32, "i8: 0.25 -> 31.75 rounds to 32");
+
+        // .5 ties go to even, which is what numpy's np.round does: 62.5 -> 62, 63.5 -> 64
+        check_i8(q[4],  62, "i8: 62.5 rounds down to 62 (half to even)");
+        check_i8(q[5],  64, "i8: 63.5 rounds up to 64 (half to even)");
+        check_i8(q[6], -62, "i8: -62.5 rounds to -62 (half to even)");
+
+        // every quant stays inside the signed byte range
+        bool in_range = true;
+        for (int8_t v : q) {
+            in_range = in_range && v >= -127 && v <= 127;
+        }
+        check(in_range, "i8: every quant is within [-127, 127]");
+
+        // a zero row has no range: scale 0 and zero quants, which a reader must
+        // not divide by
+        std::vector<float> zero(8, 0.0f);
+        std::vector<int8_t> zq(zero.size(), 7);
+
+        scale = 42.0f;
+        dump_f32_to_i8_row(zero.data(), zq.data(), (int64_t) zero.size(), &scale);
+
+        check(scale == 0.0f, "i8: an all-zero row gives scale 0");
+
+        bool all_zero = true;
+        for (int8_t v : zq) {
+            all_zero = all_zero && v == 0;
+        }
+        check(all_zero, "i8: an all-zero row quantizes to zeros");
+
+        // round-trip error on a random row must match the quantization bound
+        std::vector<float> rnd(257);
+        for (size_t i = 0; i < rnd.size(); ++i) {
+            rnd[i] = sinf(0.37f*(float) i)*2.0f;
+        }
+
+        std::vector<int8_t> rq(rnd.size());
+        dump_f32_to_i8_row(rnd.data(), rq.data(), (int64_t) rnd.size(), &scale);
+
+        double err = 0.0, ref = 0.0, amax = 0.0;
+        for (size_t i = 0; i < rnd.size(); ++i) {
+            const double x = rnd[i], xh = rq[i]*scale;
+            err += (x - xh)*(x - xh);
+            ref += x*x;
+            amax = std::max(amax, (double) fabsf(rnd[i]));
+        }
+        // uniform noise of width s has rms s/sqrt(12) = amax/(127*sqrt(12))
+        const double predicted = amax/(127.0*sqrt(12.0));
+        check(fabs(sqrt(err/rnd.size()) - predicted)/predicted < 0.05,
+                "i8: measured error matches the s/sqrt(12) prediction");
+        check(sqrt(err/ref) < 0.02, "i8: relative L2 error stays under 2% on this row");
+    }
+
+    // ---- int8 archive, for test-dump-format.py to read back
+    {
+        std::vector<float> rows = {
+            1.0f, -1.0f, 0.0f,           // amax 1
+            0.0f,  0.0f, 0.0f,           // all zero
+            0.5f,  0.25f, -2.0f,         // amax 2
+        };
+
+        for (const std::string & format : { "npz", "safetensors" }) {
+            const std::string path = dir + "/i8." + (format == "npz" ? "npz" : "safetensors");
+            auto writer = dump_writer_create(format);
+
+            std::vector<dump_array> arrays = { make_array("i8vals", "i8"), make_array("i8vals_scales", "f32") };
+            arrays[0].scale_name    = "i8vals_scales";
+            arrays[0].n_rows        = 3;
+            arrays[1].n_rows        = 3;
+            arrays[1].n_per_row     = 1;
+            arrays[1].n_dims        = 1;
+
+            if (!writer || !writer->begin(path, arrays)) {
+                check(false, format + " i8: begin() succeeded");
+                continue;
+            }
+
+            if (!writer->write_rows(0, 0, 3, rows.data())) {
+                check(false, format + " i8: write_rows() succeeded");
+                continue;
+            }
+
+            check(writer->finish(), format + " i8: finish() succeeded");
+            check(file_exists(path), format + " i8: the final file exists");
+
+            if (format == "npz") {
+                check(file_size(path) > 0, "i8 npz: the file is not empty");
+            }
+        }
+
+        // the estimate must count 1 byte per value plus the scales
+        std::vector<dump_array> arrays = { make_array("i8vals", "i8"), make_array("i8vals_scales", "f32") };
+        arrays[1].n_per_row = 1;
+        arrays[1].n_dims    = 1;
+
+        const size_t est = dump_estimate_bytes("dir", arrays);
+        const size_t raw = (size_t) (N_ROWS*N_COLS)*1 + (size_t) N_ROWS*4;
+
+        check(est >= raw, "i8: the estimate counts 1 byte per value plus 4 per scale");
+
+        // a scale pairing that does not match must be refused before any file exists
+        std::vector<dump_array> bad = { make_array("i8vals", "i8"), make_array("i8vals_scales", "f32") };
+        bad[0].scale_name = "i8vals_scales";
+        bad[1].n_per_row  = 1;
+        bad[1].n_dims     = 1;
+        bad[1].n_rows     = N_ROWS + 1;   // one scale short of one per row
+
+        auto w = dump_writer_create("npz");
+        const std::string bad_path = dir + "/i8-bad.npz";
+
+        check(!w->begin(bad_path, bad), "i8: a mismatched scale array is refused");
+        check(!file_exists(bad_path), "i8: the refused archive leaves no file");
     }
 
     // ---- npz, sequential

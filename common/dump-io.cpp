@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -202,6 +203,10 @@ const char * npy_descr(const dump_array & arr) {
     if (arr.dtype == "i32") {
         return "<i4";
     }
+    if (arr.dtype == "i8") {
+        // one byte needs no byte order, so numpy spells it '|'
+        return "|i1";
+    }
     return "<f4";
 }
 
@@ -234,6 +239,91 @@ std::string npy_header(const dump_array & arr) {
 }
 
 // ---------------------------------------------------------------------------
+// row encoding shared by the three writers
+// ---------------------------------------------------------------------------
+
+// Encode n_rows rows of `arr` starting from a row-major f32 buffer. Returns the
+// bytes to write and their length; `scratch` holds them for the converted dtypes
+// and `scales` receives the per-row scales of an "i8" array. For f32 and i32 the
+// source is returned directly, so the common case does not copy.
+const void * encode_rows(const dump_array & arr, const float * src, size_t n_rows,
+                         std::vector<uint8_t> & scratch, std::vector<float> & scales, size_t & n_bytes) {
+    const size_t n = n_rows*(size_t) arr.n_per_row;
+
+    scales.clear();
+
+    if (arr.dtype == "f16") {
+        scratch.resize(n*2);
+        dump_f32_to_f16(src, (uint16_t *) scratch.data(), n);
+        n_bytes = n*2;
+        return scratch.data();
+    }
+
+    if (arr.dtype == "i8") {
+        scratch.resize(n);
+        scales.resize(n_rows);
+
+        int8_t * q = (int8_t *) scratch.data();
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            dump_f32_to_i8_row(src + r*(size_t) arr.n_per_row, q + r*(size_t) arr.n_per_row,
+                    arr.n_per_row, &scales[r]);
+        }
+
+        n_bytes = n;
+        return scratch.data();
+    }
+
+    if (arr.dtype == "f32" || arr.dtype == "i32") {
+        n_bytes = n*4;
+        return src;
+    }
+
+    n_bytes = 0;
+    return nullptr;
+}
+
+// Resolve every array's scale_name to an index, validating the pairing. Called
+// from begin() by each writer so a malformed layout fails before any file exists
+// rather than at the first row.
+bool resolve_scales(std::vector<dump_array> & arrays) {
+    for (auto & arr : arrays) {
+        arr.scale_index = (size_t) -1;
+
+        if (!arr.has_scales()) {
+            continue;
+        }
+
+        if (arr.dtype != "i8") {
+            return false;
+        }
+
+        bool found = false;
+
+        for (size_t i = 0; i < arrays.size(); ++i) {
+            if (arrays[i].name != arr.scale_name) {
+                continue;
+            }
+
+            // one f32 scale per row, and nothing else
+            if (arrays[i].dtype != "f32" || arrays[i].n_dims != 1 || arrays[i].n_rows != arr.n_rows) {
+                return false;
+            }
+
+            arr.scale_index = i;
+            found = true;
+            break;
+        }
+
+        if (!found) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // npz: store-only entries, ZIP64 when needed, data written through known
 // offsets so nothing has to be buffered
 // ---------------------------------------------------------------------------
@@ -262,6 +352,11 @@ public:
         }
 
         this->arrays = arrays;
+
+        // pair every i8 array with its scale array before anything is written
+        if (!resolve_scales(this->arrays)) {
+            return false;
+        }
         entries.assign(arrays.size(), npz_entry{});
 
         uint64_t off = 0;
@@ -352,18 +447,23 @@ public:
             return false;
         }
 
-        const auto & arr = this->arrays[index];
-        const size_t n_elems   = n_rows*(size_t) arr.n_per_row;
-        const size_t row_bytes = (size_t) arr.n_per_row*(arr.dtype == "f16" ? 2 : 4);
-        const size_t at = row_offset*row_bytes;
+        const auto & arr = arrays[index];
+        const size_t row_bytes = (size_t) arr.n_per_row*dump_dtype_size(arr.dtype);
 
-        if (arr.dtype == "f16") {
-            scratch_f16.resize(n_elems);
-            dump_f32_to_f16(src, scratch_f16.data(), n_elems);
-            return write_raw(index, at, scratch_f16.data(), n_elems*2);
+        size_t n_bytes = 0;
+        std::vector<float> scales;
+        const void * data = encode_rows(arr, src, n_rows, scratch, scales, n_bytes);
+
+        if (data == nullptr) {
+            return false;
         }
 
-        return write_raw(index, at, src, n_elems*4);
+        if (!scales.empty() &&
+            !write_raw(arr.scale_index, row_offset*sizeof(float), scales.data(), scales.size()*sizeof(float))) {
+            return false;
+        }
+
+        return write_raw(index, row_offset*row_bytes, data, n_bytes);
     }
 
     bool write_raw(size_t index, size_t byte_offset, const void * src, size_t n) override {
@@ -529,7 +629,7 @@ private:
     uint64_t cd_offset = 0;
     bool need_zip64_eocd = false;
 
-    std::vector<uint16_t> scratch_f16;
+    std::vector<uint8_t> scratch;
 };
 
 // ---------------------------------------------------------------------------
@@ -551,6 +651,11 @@ public:
         }
 
         this->arrays = arrays;
+
+        // pair every i8 array with its scale array before anything is written
+        if (!resolve_scales(this->arrays)) {
+            return false;
+        }
 
         uint64_t data_size = 0;
         std::vector<std::string> members;
@@ -574,7 +679,8 @@ public:
             data_size += arrays[i].n_bytes();
 
             const char * st_dtype = arrays[i].dtype == "f16" ? "F16" :
-                                    arrays[i].dtype == "i32" ? "I32" : "F32";
+                                    arrays[i].dtype == "i32" ? "I32" :
+                                    arrays[i].dtype == "i8"  ? "I8"  : "F32";
 
             std::string m = quote(arrays[i].name) + ":{";
             m += "\"dtype\":" + quote(st_dtype) + ",";
@@ -613,12 +719,16 @@ public:
         // absolute file offset of each array has the header prepended
         uint64_t rel = 0;
         for (size_t i = 0; i < arrays.size(); ++i) {
-            arrays[i].file_offset = (size_t) (header_size + rel);
-            rel += arrays[i].n_bytes();
-        }
+            const size_t off = (size_t) (header_size + rel);
 
-        // keep the copy in sync: write_rows() uses it for the row stride
-        this->arrays.assign(arrays.begin(), arrays.end());
+            rel += arrays[i].n_bytes();
+
+            // both copies: write_rows() reads this->arrays, and the caller may
+            // read its own vector afterwards. assign() here would overwrite the
+            // scale indices resolved above, so only the offset is touched.
+            arrays[i].file_offset      = off;
+            this->arrays[i].file_offset = off;
+        }
 
         if (!file.resize(header_size + (size_t) data_size)) {
             return false;
@@ -633,16 +743,22 @@ public:
         }
 
         const auto & arr = arrays[index];
-        const size_t n_elems   = n_rows*(size_t) arr.n_per_row;
-        const size_t row_bytes = (size_t) arr.n_per_row*(arr.dtype == "f16" ? 2 : 4);
+        const size_t row_bytes = (size_t) arr.n_per_row*dump_dtype_size(arr.dtype);
 
-        if (arr.dtype == "f16") {
-            scratch_f16.resize(n_elems);
-            dump_f32_to_f16(src, scratch_f16.data(), n_elems);
-            return write_raw(index, row_offset*row_bytes, scratch_f16.data(), n_elems*2);
+        size_t n_bytes = 0;
+        std::vector<float> scales;
+        const void * data = encode_rows(arr, src, n_rows, scratch, scales, n_bytes);
+
+        if (data == nullptr) {
+            return false;
         }
 
-        return write_raw(index, row_offset*row_bytes, src, n_elems*4);
+        if (!scales.empty() &&
+            !write_raw(arr.scale_index, row_offset*sizeof(float), scales.data(), scales.size()*sizeof(float))) {
+            return false;
+        }
+
+        return write_raw(index, row_offset*row_bytes, data, n_bytes);
     }
 
     bool write_raw(size_t index, size_t byte_offset, const void * src, size_t n) override {
@@ -693,7 +809,7 @@ private:
     std::vector<dump_array> arrays;
     std::map<std::string, std::string> metadata;
 
-    std::vector<uint16_t> scratch_f16;
+    std::vector<uint8_t> scratch;
 };
 
 // ---------------------------------------------------------------------------
@@ -717,6 +833,11 @@ public:
         }
 
         this->arrays = arrays;
+
+        // pair every i8 array with its scale array before anything is written
+        if (!resolve_scales(this->arrays)) {
+            return false;
+        }
 
         // file_io holds a FILE * and is not movable, so it is stored by pointer
         handles.clear();
@@ -743,16 +864,22 @@ public:
         }
 
         const auto & arr = arrays[index];
-        const size_t n_elems   = n_rows*(size_t) arr.n_per_row;
-        const size_t row_bytes = (size_t) arr.n_per_row*(arr.dtype == "f16" ? 2 : 4);
+        const size_t row_bytes = (size_t) arr.n_per_row*dump_dtype_size(arr.dtype);
 
-        if (arr.dtype == "f16") {
-            scratch_f16.resize(n_elems);
-            dump_f32_to_f16(src, scratch_f16.data(), n_elems);
-            return write_raw(index, row_offset*row_bytes, scratch_f16.data(), n_elems*2);
+        size_t n_bytes = 0;
+        std::vector<float> scales;
+        const void * data = encode_rows(arr, src, n_rows, scratch, scales, n_bytes);
+
+        if (data == nullptr) {
+            return false;
         }
 
-        return write_raw(index, row_offset*row_bytes, src, n_elems*4);
+        if (!scales.empty() &&
+            !write_raw(arr.scale_index, row_offset*sizeof(float), scales.data(), scales.size()*sizeof(float))) {
+            return false;
+        }
+
+        return write_raw(index, row_offset*row_bytes, data, n_bytes);
     }
 
     bool write_raw(size_t index, size_t byte_offset, const void * src, size_t n) override {
@@ -805,7 +932,7 @@ private:
     std::vector<std::unique_ptr<file_io>> handles;
     std::map<std::string, std::string> metadata;
 
-    std::vector<uint16_t> scratch_f16;
+    std::vector<uint8_t> scratch;
 };
 
 } // namespace
@@ -814,8 +941,56 @@ private:
 // public interface
 // ---------------------------------------------------------------------------
 
+size_t dump_dtype_size(const std::string & dtype) {
+    if (dtype == "i8") {
+        return 1;
+    }
+    if (dtype == "f16") {
+        return 2;
+    }
+    if (dtype == "f32" || dtype == "i32") {
+        return 4;
+    }
+
+    return 0;
+}
+
 void dump_f32_to_f16(const float * src, uint16_t * dst, size_t n) {
     ggml_fp32_to_fp16_row(src, dst, (int64_t) n);
+}
+
+void dump_f32_to_i8_row(const float * src, int8_t * dst, int64_t n, float * scale) {
+    float amax = 0.0f;
+
+    for (int64_t i = 0; i < n; ++i) {
+        amax = std::max(amax, std::fabs(src[i]));
+    }
+
+    // a row that is entirely zero has no range to quantize; store it as zeros
+    // with a zero scale and let the reader skip the multiply
+    if (amax == 0.0f) {
+        for (int64_t i = 0; i < n; ++i) {
+            dst[i] = 0;
+        }
+        *scale = 0.0f;
+        return;
+    }
+
+    const float s    = amax/127.0f;
+    const float inv  = 1.0f/s;
+
+    for (int64_t i = 0; i < n; ++i) {
+        // nearbyint honours the default rounding mode, which is to nearest even:
+        // the same tie-breaking numpy's np.round uses, so a numpy reader can
+        // reproduce the encoder bit for bit
+        const float q = std::nearbyint(src[i]*inv);
+
+        // x == amax can land one ULP above 127 and an int8 wrap would turn it
+        // into -128, so clamp rather than assume
+        dst[i] = (int8_t) std::min(127.0f, std::max(-127.0f, q));
+    }
+
+    *scale = s;
 }
 
 std::unique_ptr<dump_writer> dump_writer_create(const std::string & format) {

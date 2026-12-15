@@ -172,20 +172,54 @@ bool dump_slots_drain(
     return true;
 }
 
+// The archive key of a slot's per-token int8 scale array, or "" when the slot
+// is stored as floats. Kept next to the slot naming so a reader, a writer and
+// --skip-existing all agree on one spelling.
+std::string dump_slot_scale_name(const dump_tap_slot & slot) {
+    if (slot.dtype != "i8") {
+        return "";
+    }
+    return slot.name + "_scales";
+}
+
+// Append a slot's array, plus its scale array for i8. One array per slot for
+// every other dtype.
+static void append_slot_arrays(const dump_tap_slot & slot, std::vector<dump_array> & arrays) {
+    dump_array arr;
+    arr.name      = slot.name;
+    arr.dtype     = slot.dtype;
+    arr.n_rows    = (int64_t) slot.n_rows;
+    arr.n_per_row = (int64_t) slot.width;
+    arr.n_dims    = 2;
+
+    const std::string scale_name = dump_slot_scale_name(slot);
+
+    if (!scale_name.empty()) {
+        // one f32 per token, which is one per row of the value array
+        dump_array sc;
+        sc.name      = scale_name;
+        sc.dtype     = "f32";
+        sc.n_rows    = (int64_t) slot.n_rows;
+        sc.n_per_row = 1;
+        sc.n_dims    = 1;
+
+        arr.scale_name = scale_name;
+
+        arrays.push_back(arr);
+        arrays.push_back(sc);
+        return;
+    }
+
+    arrays.push_back(arr);
+}
+
 void dump_slots_to_arrays(const std::vector<dump_tap_slot> & slots, std::vector<dump_array> & arrays) {
     for (const auto & slot : slots) {
         if (!slot.produced) {
             continue;
         }
 
-        dump_array arr;
-        arr.name      = slot.name;
-        arr.dtype     = slot.dtype;
-        arr.n_rows    = (int64_t) slot.n_rows;
-        arr.n_per_row = (int64_t) slot.width;
-        arr.n_dims    = 2;
-
-        arrays.push_back(arr);
+        append_slot_arrays(slot, arrays);
     }
 }
 
@@ -207,19 +241,18 @@ bool dump_write_document(
     std::vector<dump_array> arrays;
     std::vector<const float *> sources;
 
+    // the array list may grow by one per i8 slot (its scales), while `sources`
+    // stays one entry per slot, so record where each slot's array landed
+    std::vector<size_t> slot_index;
+
     for (const auto & slot : slots) {
         if (!slot.produced) {
             continue;
         }
 
-        dump_array arr;
-        arr.name      = slot.name;
-        arr.dtype     = slot.dtype;
-        arr.n_rows    = (int64_t) slot.n_rows;
-        arr.n_per_row = (int64_t) slot.width;
-        arr.n_dims    = 2;
+        slot_index.push_back(arrays.size());
 
-        arrays.push_back(arr);
+        append_slot_arrays(slot, arrays);
         sources.push_back(slot.rows.data());
     }
 
@@ -239,7 +272,9 @@ bool dump_write_document(
     }
 
     for (size_t i = 0; i < sources.size(); ++i) {
-        if (!writer->write_rows(i, 0, (size_t) arrays[i].n_rows, sources[i])) {
+        const size_t index = slot_index[i];
+
+        if (!writer->write_rows(index, 0, (size_t) arrays[index].n_rows, sources[i])) {
             err = "could not write rows into '" + path + "'";
             return false;
         }

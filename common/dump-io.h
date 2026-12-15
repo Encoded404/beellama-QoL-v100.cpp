@@ -20,22 +20,43 @@
 #include <string>
 #include <vector>
 
+// Storage size of one value of `dtype`, or 0 if the dtype is unknown.
+size_t dump_dtype_size(const std::string & dtype);
+
 struct dump_array {
     std::string name;        // archive key, e.g. "ffn_norm_12"
-    std::string dtype;       // "f32", "f16" or "i32"
+    std::string dtype;       // "f32", "f16", "i32" or "i8"
     int64_t     n_rows    = 0;
     int64_t     n_per_row = 0;
     int         n_dims    = 2;  // 1 for a flat array, 2 for a row-major table
 
+    // "i8" only: the archive key of this array's per-row f32 scale array, whose
+    // n_rows must match. Empty for every other dtype. The writers resolve it to
+    // `scale_index` in begin() so each row write does not have to search.
+    std::string scale_name;
+
     // absolute offset of the first data byte, filled by begin()
     size_t      file_offset = 0;
 
+    // index of `scale_name` in the archive, filled by begin(); max() when the
+    // array has no scales
+    size_t      scale_index = (size_t) -1;
+
     int64_t n_elements() const { return n_rows*n_per_row; }
-    size_t  n_bytes()    const { return (size_t) n_elements()*(dtype == "f16" ? 2 : 4); }
+    size_t  n_bytes()    const { return (size_t) n_elements()*dump_dtype_size(dtype); }
+
+    bool has_scales() const { return !scale_name.empty(); }
 };
 
 // f32 -> f16 with round-to-nearest-even, matching ggml_fp32_to_fp16_row()
 void dump_f32_to_f16(const float * src, uint16_t * dst, size_t n);
+
+// One row of per-token symmetric int8: s = max|x| / 127, q = round(x / s) in
+// [-127, 127], and *scale = s. Rounding is half-to-even, which is what numpy's
+// np.round does, so a reader that dequantizes as q.astype(f32) * s reproduces
+// the encoder exactly. A row of zeros yields scale 0 and all-zero quants; a
+// reader must not divide by that scale.
+void dump_f32_to_i8_row(const float * src, int8_t * dst, int64_t n, float * scale);
 
 class dump_writer {
 public:
