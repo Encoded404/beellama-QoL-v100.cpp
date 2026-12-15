@@ -33,15 +33,41 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,  hparams.n_embd_head_v_swa);
     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
 
-    // gemma4-moe28 renormalises the selected experts and then scales the mixture by a
-    // magnitude constant, and two conventions are defensible: C = n_expert (the routed
-    // sum stays on the dense scale) or C = k per layer (the honest partial sum). They
-    // differ by n_expert / k, and nothing in the weights reveals which one was used, so
-    // require the file to state it instead of guessing.
+    // gemma4-moe28 runs one of two different functions and nothing in the weights tells
+    // them apart, so require the file to state which one it was built for:
+    //
+    //   expert_gating_func = 1 (softmax)  softmax over all experts -> top k -> renormalise
+    //                                     over the selected k -> multiply by C. The bank
+    //                                     then stands in for the dense FFN only when the
+    //                                     router is uniform and per-layer C == k.
+    //   expert_gating_func = 5 (sum)      rank the raw logits -> top k -> weight 1 each.
+    //                                     Summing all n_expert experts is exactly the
+    //                                     dense FFN, and a learned router only has to
+    //                                     rank: its logit scale cannot matter.
     if (arch == LLM_ARCH_GEMMA4_MOE28) {
+        ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func, false);
+
+        if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_NONE) {
+            throw std::runtime_error(
+                    "gemma4-moe28 requires expert_gating_func (1 = softmax mixture, 5 = unit-weight expert sum)");
+        }
+        if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
+            hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SUM) {
+            throw std::runtime_error(format("gemma4-moe28: unsupported expert_gating_func %u",
+                        (unsigned) hparams.expert_gating_func));
+        }
+
         ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
 
-        if (!(hparams.expert_weights_scale > 0.0f)) {
+        if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SUM) {
+            // the unit-weight sum has nothing to scale; a file that states both is
+            // self-contradictory, so refuse it instead of silently ignoring C
+            if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
+                throw std::runtime_error(
+                        "gemma4-moe28: expert_gating_func = 5 (sum) takes no mixture scale; "
+                        "drop expert_weights_scale or write 1.0");
+            }
+        } else if (!(hparams.expert_weights_scale > 0.0f)) {
             throw std::runtime_error(
                     "gemma4-moe28 requires expert_weights_scale (the routed mixture scale C)");
         }
@@ -357,8 +383,11 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                     LLM_NORM_RMS, il);
             cb(cur, "ffn_norm", il, LLAMA_DUMP_TAP_FFN_NORM);
 
-            // softmax over all experts -> top k_layer -> renormalise -> C, with the router
-            // bias applied before the softmax; k comes from the file, per layer
+            // the gating mode comes from the file (see load_arch_hparams): softmax ->
+            // top k_layer -> renormalise -> C, or top k_layer on the raw logits -> unit
+            // weights. The router bias is applied before either. k is per layer.
+            // norm_w and expert_weights_scale only shape the weight vector, so they are
+            // inert for the sum mode (the loader rejects a non-unit scale there).
             cur = build_moe_ffn(cur,
                     model.layers[il].ffn_gate_inp,
                     model.layers[il].ffn_gate_inp_b,
@@ -372,7 +401,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                     n_expert, (int64_t) hparams.n_expert_used(il),
                     LLM_FFN_GELU, true,
                     hparams.expert_weights_scale,
-                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX,
+                    (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il);
             cb(cur, "ffn_moe_out", il);
         } else if (is_moe_layer) {

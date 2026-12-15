@@ -4,27 +4,40 @@
 End-to-end parity tests for the gemma4-moe28 architecture.
 
 Because the expert bank is a partition of the dense neurons rather than a new
-function, three identities hold and can be checked without the real checkpoint:
+function, these identities hold and can be checked without the real checkpoint:
 
-  1. uniform router, k = n_expert, C = n_expert
+  1. uniform router, k = n_expert, C = n_expert (softmax gating)
      => y = sum_e expert_e(x) = the dense FFN over the same weights
 
-  2. any router, k = 1, C = 2
+  2. any router, k = 1, C = 2 (softmax gating)
      => y = 2 * expert_selected(x), i.e. the selected expert with its down projection
         scaled by 2
 
-  3. mixed per-layer k, C = 2
+  3. mixed per-layer k, C = 2 (softmax gating)
      => layer 0 (k = 1) is 2 * expert_selected(x) while layer 1 (k = n_expert) is
         0.5 * sum_e expert_e(x); the equivalent dense model needs two different FFN
         widths and two different down scalings, so a runtime that used one k for every
         layer cannot match it
 
+  4. unit-weight (sum) gating, saturated router, k = 2
+     => y = sum of the two experts the router ranks first, each with weight 1. The
+        router logits here are far enough apart that softmax underflows every expert
+        but the argmax to exactly zero, which is the regime where a top-k taken on
+        probabilities is decided by argsort tie order instead of by the router.
+
+  5. unit-weight gating, same ranking with 100x smaller logits
+     => the same answer: a router that only ranks cannot depend on its logit scale.
+
+  6. unit-weight gating with per-layer k, and 7. with k = n_expert
+     => each layer is the dense FFN restricted to its own selected experts, with no
+        mixture scale in the file at all.
+
 Each case builds two tiny models that differ only in their FFN and requires
 llama-perplexity to score them identically. Together they cover the tensor layout
 [out, in] -> {in, out, expert}, the GELU placement, the down-projection orientation, the
-per-layer k metadata, the router bias, the softmax/top-k/renormalise path, the weight
-scale C, and the position of the FFN inside the layer (ffn_norm in, shared post-FFN
-norm out).
+per-layer k metadata, the router bias, both gating functions (softmax/top-k/renormalise
+and rank/unit-weight), the weight scale C, and the position of the FFN inside the layer
+(ffn_norm in, shared post-FFN norm out).
 
 Only numpy is required; no torch, no checkpoint.
 """
@@ -145,14 +158,31 @@ def new_writer(path: Path, arch: gguf.MODEL_ARCH, n_ff: int | list[int]) -> gguf
     return writer
 
 
-def write_moe28(path: Path, *, top_k: list[int], weight_scale: float,
+def write_moe28(path: Path, *, top_k: list[int], weight_scale: float | None = None,
+                gating: str = "softmax",
                 routers: list[np.ndarray], biases: list[np.ndarray | None],
                 gate: np.ndarray, up: np.ndarray, down: np.ndarray) -> None:
+    """
+    Write one gemma4-moe28 GGUF.
+
+    gating = "softmax" writes expert_weights_scale and expects weight_scale;
+    gating = "sum" writes no scale at all, because the unit-weight sum has none and the
+    loader rejects a file that states both.
+    """
     writer = new_writer(path, gguf.MODEL_ARCH.GEMMA4_MOE28, [EXP_WIDTH] * N_LAYER)
     writer.add_expert_count(N_EXPERT)
     writer.add_expert_used_count(top_k)
     writer.add_expert_feed_forward_length(EXP_WIDTH)
-    writer.add_expert_weights_scale(weight_scale)
+
+    if gating == "sum":
+        if weight_scale is not None and weight_scale not in (0.0, 1.0):
+            raise ValueError("sum gating takes no mixture scale")
+        writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SUM)
+    else:
+        if weight_scale is None:
+            raise ValueError("softmax gating needs a weight_scale")
+        writer.add_expert_weights_scale(float(weight_scale))
+        writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
 
     tensors = shared_tensors()
     for il in range(N_LAYER):
@@ -170,6 +200,20 @@ def write_moe28(path: Path, *, top_k: list[int], weight_scale: float,
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
+
+
+def expert_subset_dense(gate: np.ndarray, up: np.ndarray, down: np.ndarray,
+                        experts: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    A dense FFN whose neurons are exactly the union of `experts`, in that order.
+
+    A dense gated MLP sums over its neurons, so taking gate/up rows together with the
+    matching down columns preserves the output. That lets one dense model stand for the
+    *sum* of an arbitrary (non-contiguous) subset of the partition, which is what the
+    unit-weight gating mode computes.
+    """
+    rows = np.concatenate([np.arange(e * EXP_WIDTH, (e + 1) * EXP_WIDTH) for e in experts])
+    return gate[rows], up[rows], down[:, rows]
 
 
 def write_dense(path: Path, *, gates: list[np.ndarray], ups: list[np.ndarray],
@@ -275,6 +319,51 @@ def main() -> None:
                     downs=[2.0 * down[:, sl], 0.5 * down])
         ok &= compare(args.perplexity, text, "mixed per-layer k",
                       tmp / "case3-moe28.gguf", tmp / "case3-dense.gguf")
+
+        # --- unit-weight (sum) gating -------------------------------------------
+        # The router bias pins the top-2 to experts {1, 3} for every token. Under the
+        # softmax path this same router collapses to softmax = [0, 1, 0, 0], so top-k
+        # becomes {1, 0}: the second slot is decided by argsort tie order on exact
+        # zeros, not by the router. Under sum gating the router still ranks and both
+        # selected experts add with weight 1.
+        hot_bias = np.array([0.0, 400.0, 0.0, 100.0], dtype=np.float32)
+        g_13, u_13, d_13 = expert_subset_dense(gate, up, down, [1, 3])
+
+        # case 4: saturated router, k = 2 => expert 1 + expert 3
+        write_moe28(tmp / "case4-moe28.gguf", top_k=[2] * N_LAYER, gating="sum",
+                    routers=[zeros] * N_LAYER, biases=[hot_bias] * N_LAYER,
+                    gate=gate, up=up, down=down)
+        write_dense(tmp / "case4-dense.gguf",
+                    gates=[g_13] * N_LAYER, ups=[u_13] * N_LAYER, downs=[d_13] * N_LAYER)
+        ok &= compare(args.perplexity, text, "sum: saturated router, k=2",
+                      tmp / "case4-moe28.gguf", tmp / "case4-dense.gguf")
+
+        # case 5: the same ranking with 100x smaller logits must give the same answer:
+        # a router that only ranks cannot depend on its own logit scale
+        cool_bias = (hot_bias / 100.0).astype(np.float32)
+        write_moe28(tmp / "case5-moe28.gguf", top_k=[2] * N_LAYER, gating="sum",
+                    routers=[zeros] * N_LAYER, biases=[cool_bias] * N_LAYER,
+                    gate=gate, up=up, down=down)
+        ok &= compare(args.perplexity, text, "sum: router scale invariance",
+                      tmp / "case5-moe28.gguf", tmp / "case4-dense.gguf")
+
+        # case 6: sum gating with per-layer k (2 then n_expert) => each layer is the
+        # dense FFN restricted to its own selected experts
+        write_moe28(tmp / "case6-moe28.gguf", top_k=[2, N_EXPERT], gating="sum",
+                    routers=[zeros] * N_LAYER, biases=[hot_bias, None],
+                    gate=gate, up=up, down=down)
+        write_dense(tmp / "case6-dense.gguf",
+                    gates=[g_13, gate], ups=[u_13, up], downs=[d_13, down])
+        ok &= compare(args.perplexity, text, "sum: mixed per-layer k",
+                      tmp / "case6-moe28.gguf", tmp / "case6-dense.gguf")
+
+        # case 7: k = n_expert under sum gating is the whole partition, with no mixture
+        # scale anywhere in the file
+        write_moe28(tmp / "case7-moe28.gguf", top_k=[N_EXPERT] * N_LAYER, gating="sum",
+                    routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down)
+        ok &= compare(args.perplexity, text, "sum: full partition",
+                      tmp / "case7-moe28.gguf", tmp / "case1-dense.gguf")
 
     if not ok:
         raise SystemExit("FAIL: gemma4-moe28 does not reproduce the equivalent dense FFN")

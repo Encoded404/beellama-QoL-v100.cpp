@@ -819,17 +819,27 @@ class Gemma4Moe28Model(Gemma4Model):
     linear router (`mlp.router.gate.weight`, optional `mlp.router.router_bias`) and one
     gated MLP per expert (`mlp.experts.<e>.gate_proj`, `.up_proj`, `.down_proj`). The
     experts partition the dense intermediate width - the bank stands in for the dense
-    MLP instead of being added next to it - so the router output is renormalised over
-    the selected k and scaled by one magnitude constant, and k is fixed per layer.
+    MLP instead of being added next to it - so with all experts selected the layer is
+    the dense FFN, and k is fixed per layer.
 
-    Routing metadata is read from config.json:
+    Two gating functions can be expressed for that bank and the weights do not reveal
+    which one a checkpoint was trained for, so config.json must state it:
+
+        expert_gating   "sum"      rank the raw logits, top k, every selected expert
+                                   adds with weight 1: the dense FFN restricted to the
+                                   selected experts, and the router's logit scale
+                                   cannot matter. No weight_scale is written.
+                        "softmax"  softmax over all experts -> top k -> renormalise over
+                                   the selected k -> multiply by weight_scale. With a
+                                   uniform router this is the dense FFN only when the
+                                   scale equals k per layer.
+
+    Routing metadata is also read from config.json:
 
         layer_top_k     int or list, the k used per layer
                         (falls back to num_experts_per_tok)
         weight_scale    float, the magnitude C applied to the renormalised mixture
-                        (falls back to num_experts, the convention that keeps the routed
-                        sum on the dense scale; C = k per layer is the other one and
-                        differs from it by num_experts / k)
+                        (softmax mode only; falls back to num_experts)
 
     Attention, the sliding/full layer pattern, RoPE, per-layer embeddings, the tied LM
     head, logit softcapping and the tokenizer are the gemma4 conversion, unchanged.
@@ -871,6 +881,22 @@ class Gemma4Moe28Model(Gemma4Model):
             raise ValueError(f"layer_top_k has {len(top_k)} entries, expected {self.block_count}")
         return top_k
 
+    def _gating(self) -> str:
+        """
+        The gating function the checkpoint was trained for, from config.json.
+
+        There is no default: "sum" and "softmax" are different functions, the weights
+        do not reveal which one was used, and a wrong choice silently changes what the
+        layer computes, so the checkpoint has to say.
+        """
+        gating = self.find_hparam(["expert_gating", "moe_gating", "router_gating"], optional=True)
+        if gating is None:
+            raise ValueError("config.json declares no expert gating (expert_gating: \"sum\" or \"softmax\")")
+        gating = str(gating).strip().lower()
+        if gating not in ("sum", "softmax"):
+            raise ValueError(f"expert_gating = {gating!r}; expected \"sum\" or \"softmax\"")
+        return gating
+
     def set_gguf_parameters(self):
         hparams = self.hparams
 
@@ -884,6 +910,7 @@ class Gemma4Moe28Model(Gemma4Model):
 
         n_expert = self._n_expert()
         top_k = self._top_k()
+        gating = self._gating()
 
         n_ff_exp = self.find_hparam(["expert_intermediate_size", "moe_intermediate_size"], optional=True)
         if not n_ff_exp:
@@ -897,16 +924,31 @@ class Gemma4Moe28Model(Gemma4Model):
 
         weight_scale = self.find_hparam(["weight_scale", "routed_scaling_factor", "expert_weights_scale"],
                                         optional=True)
-        if weight_scale is None:
-            weight_scale = float(n_expert)
-            logger.warning("no weight_scale in config.json; using C = num_experts = %g", weight_scale)
 
         self.gguf_writer.add_expert_count(n_expert)
         self.gguf_writer.add_expert_used_count(top_k)
         self.gguf_writer.add_expert_feed_forward_length(n_ff_exp)
-        self.gguf_writer.add_expert_weights_scale(float(weight_scale))
 
-        logger.info("gemma4-moe28: %d experts of %d neurons, per-layer k %d..%d, weight scale %g",
+        if gating == "sum":
+            # the unit-weight sum has nothing to scale; a checkpoint that states both is
+            # self-contradictory, and the loader rejects that combination too
+            if weight_scale is not None and float(weight_scale) not in (0.0, 1.0):
+                raise ValueError(f"expert_gating = \"sum\" takes no mixture scale, but weight_scale "
+                                 f"= {float(weight_scale):g} was given; drop it or write 1.0")
+            self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SUM)
+
+            logger.info("gemma4-moe28: %d experts of %d neurons, per-layer k %d..%d, gating sum",
+                        n_expert, n_ff_exp, min(top_k), max(top_k))
+            return
+
+        if weight_scale is None:
+            weight_scale = float(n_expert)
+            logger.warning("no weight_scale in config.json; using C = num_experts = %g", weight_scale)
+
+        self.gguf_writer.add_expert_weights_scale(float(weight_scale))
+        self.gguf_writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
+
+        logger.info("gemma4-moe28: %d experts of %d neurons, per-layer k %d..%d, gating softmax, weight scale %g",
                     n_expert, n_ff_exp, min(top_k), max(top_k), float(weight_scale))
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:

@@ -5954,6 +5954,10 @@ class ExpertGatingFuncType(IntEnum):
     SOFTMAX       = 1
     SIGMOID       = 2
     SQRTSOFTPLUS  = 4
+    # partition MoE (MoEfication): the router only ranks, the selected experts add
+    # with weight 1 and no mixture scale is applied. Must match
+    # LLAMA_EXPERT_GATING_FUNC_TYPE_SUM in src/llama-hparams.h.
+    SUM           = 5
 
 
 # TODO: add GGMLFileType from ggml_ftype in ggml.h

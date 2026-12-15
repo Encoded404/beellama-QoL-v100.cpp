@@ -19,6 +19,11 @@ enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID        = 2,
     LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT = 3, // applied to the router weights instead of the logits
     LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS  = 4,
+    // MoEfication / partition MoE: the router only ranks the experts. The top-k are
+    // selected on the raw logits and every selected expert adds with weight 1, so
+    // summing all n_expert experts reproduces the dense FFN the bank was cut from.
+    // No softmax, no renormalisation and no mixture scale are applied.
+    LLAMA_EXPERT_GATING_FUNC_TYPE_SUM            = 5,
 };
 
 enum llama_swa_type {

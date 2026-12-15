@@ -18,7 +18,8 @@ N_EXPERT = 2
 EXP_WIDTH = 3
 
 
-def make_model(*, top_k=[1, 2], weight_scale=2.0, n_expert=N_EXPERT) -> Gemma4Moe28Model:
+def make_model(*, top_k=[1, 2], weight_scale=2.0, n_expert=N_EXPERT,
+               gating="softmax") -> Gemma4Moe28Model:
     model = Gemma4Moe28Model.__new__(Gemma4Moe28Model)
     model.gguf_writer = gguf.GGUFWriter(
         path=None, arch=gguf.MODEL_ARCH_NAMES[model.model_arch]
@@ -34,6 +35,8 @@ def make_model(*, top_k=[1, 2], weight_scale=2.0, n_expert=N_EXPERT) -> Gemma4Mo
     }
     if weight_scale is not None:
         model.hparams["weight_scale"] = weight_scale
+    if gating is not None:
+        model.hparams["expert_gating"] = gating
     model.block_count = 2
     model.tensor_map = gguf.get_tensor_name_map(model.model_arch, model.block_count)
     model._bank_parts = {}
@@ -89,6 +92,7 @@ def test_metadata_uses_per_layer_k_and_weight_scale() -> None:
     assert list(md[f"{arch}.expert_used_count"]) == [1, 2]
     assert md[f"{arch}.expert_feed_forward_length"] == EXP_WIDTH
     assert md[f"{arch}.expert_weights_scale"] == 2.0
+    assert md[f"{arch}.expert_gating_func"] == gguf.ExpertGatingFuncType.SOFTMAX
 
 
 def test_weight_scale_falls_back_to_expert_count() -> None:
@@ -99,6 +103,57 @@ def test_weight_scale_falls_back_to_expert_count() -> None:
 
     arch = gguf.MODEL_ARCH_NAMES[model.model_arch]
     assert metadata(model)[f"{arch}.expert_weights_scale"] == float(N_EXPERT)
+
+
+def test_sum_gating_writes_no_mixture_scale() -> None:
+    model = make_model(top_k=[1, 2], weight_scale=None, gating="sum")
+
+    with patch.object(Gemma4Model, "set_gguf_parameters", lambda self: None):
+        model.set_gguf_parameters()
+
+    md = metadata(model)
+    arch = gguf.MODEL_ARCH_NAMES[model.model_arch]
+    assert md[f"{arch}.expert_gating_func"] == gguf.ExpertGatingFuncType.SUM
+    # the unit-weight sum has nothing to scale, so the key must not be written at all
+    assert f"{arch}.expert_weights_scale" not in md
+    assert list(md[f"{arch}.expert_used_count"]) == [1, 2]
+
+
+def test_sum_gating_rejects_a_mixture_scale() -> None:
+    # C = 28 with a unit-weight sum is self-contradictory; the loader rejects it, so the
+    # converter must refuse to write it
+    model = make_model(weight_scale=float(N_EXPERT), gating="sum")
+    with patch.object(Gemma4Model, "set_gguf_parameters", lambda self: None):
+        try:
+            model.set_gguf_parameters()
+        except ValueError as exc:
+            assert "takes no mixture scale" in str(exc)
+        else:
+            raise AssertionError("sum gating accepted a mixture scale")
+
+
+def test_missing_gating_is_an_error() -> None:
+    # the two gating functions are different models and the weights do not reveal which
+    # one a checkpoint was trained for
+    model = make_model(gating=None)
+    with patch.object(Gemma4Model, "set_gguf_parameters", lambda self: None):
+        try:
+            model.set_gguf_parameters()
+        except ValueError as exc:
+            assert "expert_gating" in str(exc)
+        else:
+            raise AssertionError("conversion accepted a checkpoint with no gating mode")
+
+
+def test_unknown_gating_is_an_error() -> None:
+    model = make_model(gating="softmax2")
+    with patch.object(Gemma4Model, "set_gguf_parameters", lambda self: None):
+        try:
+            model.set_gguf_parameters()
+        except ValueError as exc:
+            assert "expert_gating" in str(exc)
+        else:
+            raise AssertionError("conversion accepted an unknown gating mode")
 
 
 def test_hf_architecture_resolves_through_the_converter_entry_point() -> None:
