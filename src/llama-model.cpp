@@ -1670,6 +1670,118 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+bool llama_model_base::validate_moe_tiers() {
+    if (!moe_tiered) {
+        moe_tier_validated = true;
+        return true;
+    }
+
+    bool native = true;
+
+    auto check_bank = [&](const llama_expert_bank & bank) -> bool {
+        if (!bank.tiered()) {
+            return true;
+        }
+        if (bank.tiers.empty() || bank.offsets.size() != bank.tiers.size() + 1) {
+            LLAMA_LOG_ERROR("%s: malformed tier bank\n", __func__);
+            return false;
+        }
+        if (bank.offsets.back() != hparams.n_expert) {
+            LLAMA_LOG_ERROR("%s: tier bank covers %lld experts, expected %lld\n",
+                    __func__, (long long) bank.offsets.back(), (long long) hparams.n_expert);
+            return false;
+        }
+
+        if (bank.perm) {
+            std::vector<int32_t> perm((size_t) hparams.n_expert);
+            ggml_backend_tensor_get(bank.perm, perm.data(), 0, perm.size()*sizeof(int32_t));
+            std::vector<uint8_t> seen((size_t) hparams.n_expert, 0);
+            for (int32_t v : perm) {
+                if (v < 0 || v >= hparams.n_expert || seen[v]) {
+                    LLAMA_LOG_ERROR("%s: .perm is not a bijection over [0,%d)\n", __func__, (int) hparams.n_expert);
+                    return false;
+                }
+                seen[v] = 1;
+            }
+        }
+
+        ggml_backend_buffer_t buf = bank.tiers[0]->buffer;
+        ggml_backend_buffer_type_t buft = buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+        if (!dev && buft && ggml_backend_buft_is_host(buft)) {
+            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        if (!dev) {
+            LLAMA_LOG_WARN("%s: no device for tier buffer (native disabled)\n", __func__);
+            native = false;
+            return true;
+        }
+        for (ggml_tensor * t : bank.tiers) {
+            ggml_backend_buffer_type_t t_buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+            ggml_backend_dev_t t_dev = t_buft ? ggml_backend_buft_get_device(t_buft) : nullptr;
+            if (!t_dev && t_buft && ggml_backend_buft_is_host(t_buft)) {
+                t_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
+            if (t_dev != dev) {
+                LLAMA_LOG_WARN("%s: tier device differs (native disabled)\n", __func__);
+                native = false;
+            }
+        }
+        if (bank.perm) {
+            ggml_backend_buffer_type_t p_buft = bank.perm->buffer ? ggml_backend_buffer_get_type(bank.perm->buffer) : nullptr;
+            ggml_backend_dev_t p_dev = p_buft ? ggml_backend_buft_get_device(p_buft) : nullptr;
+            if (!p_dev && p_buft && ggml_backend_buft_is_host(p_buft)) {
+                p_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
+            if (p_dev != dev) {
+                LLAMA_LOG_WARN("%s: perm device differs (native disabled)\n", __func__);
+                native = false;
+            }
+        }
+
+        ggml_init_params ip = { 1024*1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bank.tiers[0]->ne[0], 1, 1);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+        ggml_tensor * op = ggml_mul_mat_id_range(ctx, bank.tiers[0], b, ids, bank.perm,
+                (int) bank.n_expert(), (int) bank.offsets[0], (int) bank.offsets[1]);
+        if (!ggml_backend_dev_supports_op(dev, op)) {
+            LLAMA_LOG_WARN("%s: backend does not support the range op (native disabled)\n", __func__);
+            native = false;
+        }
+        ggml_free(ctx);
+        return true;
+    };
+
+    for (auto & layer : layers) {
+        if (!check_bank(layer.ffn_gate_exps_bank) ||
+            !check_bank(layer.ffn_up_exps_bank) ||
+            !check_bank(layer.ffn_down_exps_bank)) {
+            return false;
+        }
+
+        // Gate/up may fuse in one kernel only when they select the same local
+        // slot.  The converter writes one .perm per projection even when the
+        // orders are equal, so alias identical permutations by content.  The
+        // fusion predicate still compares lo/hi/n_expert and bank types.
+        auto & gate_bank = layer.ffn_gate_exps_bank;
+        auto & up_bank   = layer.ffn_up_exps_bank;
+        if (gate_bank.perm && up_bank.perm && gate_bank.perm != up_bank.perm) {
+            const size_t n = (size_t) hparams.n_expert;
+            std::vector<int32_t> a(n), b(n);
+            ggml_backend_tensor_get(gate_bank.perm, a.data(), 0, n*sizeof(int32_t));
+            ggml_backend_tensor_get(up_bank.perm,   b.data(), 0, n*sizeof(int32_t));
+            if (a == b) {
+                up_bank.perm = gate_bank.perm;
+            }
+        }
+    }
+
+    moe_tier_native = native;
+    moe_tier_validated = true;
+    return true;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2128,6 +2240,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
+    }
+
+    if (!validate_moe_tiers()) {
+        return false;
     }
 
     if (!hadamard_weight_blocks.empty() || !hadamard_inverse_blocks.empty()) {

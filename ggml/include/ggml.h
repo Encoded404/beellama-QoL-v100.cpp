@@ -580,6 +580,7 @@ extern "C" {
 
         GGML_OP_MUL_MAT,
         GGML_OP_MUL_MAT_ID,
+        GGML_OP_MUL_MAT_ID_RANGE,
         GGML_OP_OUT_PROD,
 
         GGML_OP_SCALE,
@@ -1575,6 +1576,34 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // indirect matrix multiplication over one contiguous slot range of the bank
+    // maps the router id through perm (optional) to the bank slot and computes
+    // pairs whose mapped slot is in [lo, hi); the result is [out, k, T], indexed
+    // by the ids pair, not by the bank slot
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_range(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * perm,
+            int                   n_expert,
+            int                   lo,
+            int                   hi);
+
+    // accumulating form: writes into dst and returns a view of dst
+    // dep is an ordering-only dependency (never read by the op)
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_range_acc(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * as,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * perm,
+            struct ggml_tensor  * dst,
+            int                   n_expert,
+            int                   lo,
+            int                   hi,
+            struct ggml_tensor  * dep);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

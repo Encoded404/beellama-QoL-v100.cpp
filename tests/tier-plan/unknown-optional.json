@@ -1,0 +1,19 @@
+{
+  "format": "beellama.expert-tiers.v3",
+  "n_expert": 2,
+  "notes": "unknown top-level fields must warn, not fail",
+  "layers": {
+    "0": {
+      "author": "external producer",
+      "gate": {"order": [1, 0], "cuts": [0, 2], "note": "kept for audit"},
+      "up": {"order": [1, 0], "cuts": [0, 2]},
+      "down": {"order": [1, 0], "cuts": [0, 2]}
+    }
+  },
+  "palette": {
+    "gate": ["q4_K"],
+    "up": ["q4_K"],
+    "down": ["q4_K"],
+    "comment": "one type per projection per tier"
+  }
+}

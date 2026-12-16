@@ -1391,6 +1391,10 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     }
 
     if (qs.n_fallback > 0) {
+        if (params->fail_on_fallback) {
+            throw std::runtime_error(format("%d of %d tensor(s) required fallback quantization",
+                    qs.n_fallback, ml.n_tensors));
+        }
         LLAMA_LOG_WARN("%s: WARNING: %d of %d tensor(s) required fallback quantization\n",
                 __func__, qs.n_fallback, ml.n_tensors);
     }
@@ -1416,7 +1420,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.kv_overrides                =*/ nullptr,
         /*.tensor_type                 =*/ nullptr,
         /*.prune_layers                =*/ nullptr,
-        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE
+        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE,
+        /*.fail_on_fallback            =*/ false
     };
 
     return result;

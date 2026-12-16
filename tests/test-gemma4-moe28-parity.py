@@ -202,6 +202,66 @@ def write_moe28(path: Path, *, top_k: list[int], weight_scale: float | None = No
     writer.close()
 
 
+def write_moe28_tiered(path: Path, *, top_k: list[int], weight_scale: float,
+                       gating: str,
+                       routers: list[np.ndarray], biases: list[np.ndarray | None],
+                       gate: np.ndarray, up: np.ndarray, down: np.ndarray,
+                       orders: dict[str, list[int]], cuts: list[int],
+                       wrong_perm: set[str] | None = None,
+                       invalid_perm: set[str] | None = None) -> None:
+    """Same model as write_moe28, but each projection is split into two permuted banks."""
+    writer = new_writer(path, gguf.MODEL_ARCH.GEMMA4_MOE28, [EXP_WIDTH] * N_LAYER)
+    writer.add_expert_count(N_EXPERT)
+    writer.add_expert_used_count(top_k)
+    writer.add_expert_feed_forward_length(EXP_WIDTH)
+    if gating == "sum":
+        writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SUM)
+    else:
+        writer.add_expert_weights_scale(float(weight_scale))
+        writer.add_expert_gating_func(gguf.ExpertGatingFuncType.SOFTMAX)
+
+    tensors = shared_tensors()
+    for il in range(N_LAYER):
+        p = f"blk.{il}."
+        tensors[p + "ffn_gate_inp.weight"] = routers[il]
+        if biases[il] is not None:
+            tensors[p + "ffn_gate_inp.bias"] = biases[il]
+
+        for name, w in (("gate", gate), ("up", up), ("down", down)):
+            bank = expert_bank(w)
+            order = orders[name]
+            assert sorted(order) == list(range(N_EXPERT))
+            bank = bank[order]  # slot i holds original expert order[i]
+            perm = np.argsort(order).astype(np.int32)  # router id -> slot
+            if wrong_perm and name in wrong_perm:
+                perm = perm[::-1].copy()  # deliberately wrong for the negative test
+            if invalid_perm and name in invalid_perm:
+                perm[0] = perm[1]  # not a bijection: the loader must reject it
+            tensors[p + f"ffn_{name}_exps.weight"] = bank[cuts[0]:cuts[1]]
+            tensors[p + f"ffn_{name}_exps_t1.weight"] = bank[cuts[1]:cuts[2]]
+            tensors[p + f"ffn_{name}_exps.perm"] = perm.reshape(-1, 1)
+
+            # masked-mode tables: router id -> local id in this bank (clamped), and mask
+            for t, suffix in enumerate(("", "_t1")):
+                lo, hi = cuts[t], cuts[t + 1]
+                map_t = np.zeros(N_EXPERT, dtype=np.int32)
+                mask_t = np.zeros(N_EXPERT, dtype=np.float32)
+                for r in range(N_EXPERT):
+                    slot = int(perm[r])
+                    if lo <= slot < hi:
+                        map_t[r] = slot - lo
+                        mask_t[r] = 1.0
+                tensors[p + f"ffn_{name}_exps{suffix}.map"] = map_t.reshape(-1, 1)
+                tensors[p + f"ffn_{name}_exps{suffix}.mask"] = mask_t.reshape(-1, 1)
+
+    for name, data in tensors.items():
+        writer.add_tensor(name, data)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
 def expert_subset_dense(gate: np.ndarray, up: np.ndarray, down: np.ndarray,
                         experts: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -240,25 +300,28 @@ def write_dense(path: Path, *, gates: list[np.ndarray], ups: list[np.ndarray],
 PPL_RE = re.compile(r"Final estimate: PPL = ([0-9.]+)")
 
 
-def run_perplexity(binary: Path, model: Path, text: Path) -> float:
+def run_perplexity(binary: Path, model: Path, text: Path, extra: list[str] | None = None,
+                   chunks: int = 3) -> float | None:
     cmd = [str(binary), "-m", str(model), "-f", str(text),
-           "-c", "64", "-b", "64", "-ub", "64", "--chunks", "1", "-t", "1", "-ngl", "0"]
+           "-c", "64", "-b", "64", "-ub", "64", "--chunks", str(chunks), "-t", "1", "-ngl", "0"]
+    if extra:
+        cmd += extra
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        sys.stderr.write(proc.stdout[-8000:])
-        sys.stderr.write(proc.stderr[-8000:])
-        raise SystemExit(f"llama-perplexity failed for {model}")
+        return None
     m = PPL_RE.search(proc.stdout + proc.stderr)
-    if m is None:
-        sys.stderr.write(proc.stdout[-8000:])
-        sys.stderr.write(proc.stderr[-8000:])
-        raise SystemExit(f"no perplexity estimate in the output for {model}")
-    return float(m.group(1))
+    return float(m.group(1)) if m is not None else None
 
 
-def compare(binary: Path, text: Path, label: str, moe: Path, dense: Path) -> bool:
-    ppl_moe = run_perplexity(binary, moe, text)
-    ppl_dense = run_perplexity(binary, dense, text)
+def compare(binary: Path, text: Path, label: str, moe: Path, dense: Path, extra: list[str] | None = None) -> bool:
+    ppl_moe = ppl_dense = None
+    for chunks in (3, 2, 1):
+        ppl_moe = run_perplexity(binary, moe, text, extra, chunks)
+        ppl_dense = run_perplexity(binary, dense, text, extra, chunks)
+        if ppl_moe is not None and ppl_dense is not None:
+            break
+    if ppl_moe is None or ppl_dense is None:
+        raise SystemExit(f"no perplexity estimate for {moe} or {dense}")
     rel = abs(ppl_moe - ppl_dense) / max(abs(ppl_dense), 1e-12)
     print(f"[{label}] moe28 PPL = {ppl_moe:.6f}  equivalent PPL = {ppl_dense:.6f}  rel = {rel:.3e}")
     # the two computations group the same products differently at most, so they must
@@ -364,6 +427,55 @@ def main() -> None:
                     gate=gate, up=up, down=down)
         ok &= compare(args.perplexity, text, "sum: full partition",
                       tmp / "case7-moe28.gguf", tmp / "case1-dense.gguf")
+
+    # tiered banks: two tiers, distinct non-identity orders per projection
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        text = tmp / "text.txt"
+        text.write_text("the quick brown fox jumps over the lazy dog\n" * 4, encoding="utf-8")
+        orders = {
+            "gate": [3, 0, 2, 1],
+            "up":   [1, 3, 0, 2],
+            "down": [2, 1, 3, 0],
+        }
+        write_moe28_tiered(tmp / "tiered.gguf", top_k=[2] * N_LAYER, weight_scale=2.0,
+                    gating="softmax", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down, orders=orders, cuts=[0, 2, 4])
+        write_moe28(tmp / "tiered-fused.gguf", top_k=[2] * N_LAYER, weight_scale=2.0,
+                    gating="softmax", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down)
+        ok &= compare(args.perplexity, text, "tiered 2x2 distinct perms",
+                      tmp / "tiered.gguf", tmp / "tiered-fused.gguf")
+        ok &= compare(args.perplexity, text, "tiered masked",
+                      tmp / "tiered.gguf", tmp / "tiered-fused.gguf",
+                      extra=["--moe-tier-mode", "masked"])
+
+        # negative: a non-bijective permutation must fail the loader
+        write_moe28_tiered(tmp / "tiered-invalid.gguf", top_k=[2] * N_LAYER, weight_scale=2.0,
+                    gating="softmax", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down, orders=orders, cuts=[0, 2, 4],
+                    invalid_perm={"gate"})
+        ppl_invalid = run_perplexity(args.perplexity, tmp / "tiered-invalid.gguf", text)
+        invalid_ok = ppl_invalid is None
+        print(f"[tiered invalid perm] loader rejected = {invalid_ok} {'PASS' if invalid_ok else 'FAIL'}")
+        ok &= invalid_ok
+
+        # negative: a wrong up permutation must change the logits
+        write_moe28_tiered(tmp / "tiered-bad.gguf", top_k=[2] * N_LAYER, weight_scale=2.0,
+                    gating="softmax", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down, orders=orders, cuts=[0, 2, 4],
+                    wrong_perm={"up"})
+        ppl_bad = ppl_ref = None
+        for chunks in (3, 2, 1):
+            ppl_bad = run_perplexity(args.perplexity, tmp / "tiered-bad.gguf", text, chunks=chunks)
+            ppl_ref = run_perplexity(args.perplexity, tmp / "tiered-fused.gguf", text, chunks=chunks)
+            if ppl_bad is not None and ppl_ref is not None:
+                break
+        assert ppl_bad is not None and ppl_ref is not None
+        rel = abs(ppl_bad - ppl_ref) / max(abs(ppl_ref), 1e-12)
+        bad_ok = rel > 1e-3
+        print(f"[tiered wrong up perm] PPL = {ppl_bad:.6f} vs {ppl_ref:.6f} rel = {rel:.3e} {'PASS' if bad_ok else 'FAIL'}")
+        ok &= bad_ok
 
     if not ok:
         raise SystemExit("FAIL: gemma4-moe28 does not reproduce the equivalent dense FFN")

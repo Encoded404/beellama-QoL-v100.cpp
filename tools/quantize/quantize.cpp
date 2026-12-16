@@ -150,6 +150,7 @@ static void usage(const char * executable) {
     printf("                                      this is an advanced option to selectively quantize tensors. may be specified multiple times.\n");
     printf("                                      example: --tensor-type attn_q=q8_0\n");
     printf("  --tensor-type-file tensor_types.txt\n");
+    printf("  --fail-on-fallback                  abort if any tensor needs a fallback type\n");
     printf("                                      list of tensors to quantize to a specific ggml_type\n");
     printf("                                      this is an advanced option to selectively quantize a long list of tensors.\n");
     printf("                                      the file should use the same format as above, separated by spaces or newlines.\n");
@@ -410,7 +411,9 @@ int llama_quantize(int argc, char ** argv) {
     std::vector<int> prune_layers;
 
     for (; arg_idx < argc && strncmp(argv[arg_idx], "--", 2) == 0; arg_idx++) {
-        if (strcmp(argv[arg_idx], "--leave-output-tensor") == 0) {
+        if (strcmp(argv[arg_idx], "--fail-on-fallback") == 0) {
+            params.fail_on_fallback = true;
+        } else if (strcmp(argv[arg_idx], "--leave-output-tensor") == 0) {
             params.quantize_output_tensor = false;
         } else if (strcmp(argv[arg_idx], "--output-tensor-type") == 0) {
             if (arg_idx < argc-1) {

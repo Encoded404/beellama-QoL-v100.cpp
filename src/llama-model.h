@@ -258,6 +258,22 @@ struct llama_layer_switch_lora {
     struct ggml_tensor * b_down = nullptr;
 };
 
+struct llama_expert_bank {
+    std::vector<struct ggml_tensor *> tiers; // tier 0 first
+    struct ggml_tensor * perm = nullptr;    // [1, n_expert] I32; router id -> slot
+    std::vector<struct ggml_tensor *> maps;
+    std::vector<struct ggml_tensor *> masks;
+    std::vector<int64_t> offsets;           // [K+1]
+
+    int64_t n_expert() const { return offsets.empty() ? 0 : offsets.back(); }
+    bool tiered() const { return tiers.size() > 1 || perm != nullptr; }
+    bool masked_ready() const {
+        if (maps.size() != tiers.size() || masks.size() != tiers.size()) return false;
+        for (size_t i = 0; i < tiers.size(); ++i) if (!maps[i] || !masks[i]) return false;
+        return true;
+    }
+};
+
 struct llama_layer {
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
@@ -341,6 +357,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    struct llama_expert_bank ffn_gate_exps_bank;
+    struct llama_expert_bank ffn_up_exps_bank;
+    struct llama_expert_bank ffn_down_exps_bank;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -645,6 +664,12 @@ struct llama_model {
     // per-tensor activation precision policy
     llama_prec_policy prec_policy;
 
+    // tiered MoE experts
+    bool moe_tiered = false;
+    bool moe_tier_native = false;
+    bool moe_tier_validated = false;
+    std::string moe_tier_recipe;
+
     // for classifier models
     std::vector<std::string> classifier_labels;
 
@@ -853,6 +878,8 @@ struct llama_model_base : public llama_model {
     virtual ~llama_model_base() = default;
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    bool validate_moe_tiers();
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

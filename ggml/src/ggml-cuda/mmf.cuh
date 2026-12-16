@@ -3,6 +3,7 @@
 #include "mma.cuh"
 #include "common.cuh"
 #include "convert.cuh"
+#include "mmid.cuh"
 
 using namespace ggml_cuda_mma;
 
@@ -39,9 +40,15 @@ struct mmf_ids_data {
     const int32_t * expert_bounds_dev = nullptr;
     int n_experts = 0;
     int sis1 = 0;
+    int64_t n_expert_used = 0;
+    // GGML_OP_MUL_MAT_ID_RANGE always uses the compact kernel: the direct ids kernel
+    // only stores the first matching slot per (token, expert), which is wrong once
+    // unowned pairs are routed to a dummy expert.
+    bool is_range = false;
 };
 
-void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    const ggml_cuda_mmid_range * range = nullptr);
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * scr0_ne,
     const size_t * src0_nb, const ggml_tensor * src1, const int src1_ncols, bool mul_mat_id);
@@ -603,8 +610,16 @@ static inline void mul_mat_f_switch_ids(
 
     // Use the compact-ids kernel only for larger tiles; for small ncols_dst (< 16)
     // we prefer the normal mul_mat_f path with has_ids=true.
-    if (has_ids_data && ncols_dst > 16) {
-        const int max_tiles = (int) ((ncols_dst + cols_per_block - 1) / cols_per_block);
+    if (has_ids_data && (ncols_dst > 16 || ids_data->is_range)) {
+        // Unowned pairs are excluded from the compact lists, so per-expert counts are
+        // normally <= ncols_dst (each token uses an expert at most once). Range ids are
+        // not required to be distinct, so size the grid for the worst case; excess
+        // tiles return immediately in the kernel.
+        const int64_t ncols_bound = ids_data->is_range ? ncols_dst*ids_data->n_expert_used : ncols_dst;
+        // CUDA grid.z is limited to 65535. With distinct router ids the per-expert count
+        // is <= ncols_dst, so the real tile count stays below the clamp.
+        const int64_t max_tiles_64 = (ncols_bound + cols_per_block - 1) / cols_per_block;
+        const int max_tiles = (int) std::min<int64_t>(max_tiles_64, 65535);
         if (max_tiles == 0) {
             return;
         }

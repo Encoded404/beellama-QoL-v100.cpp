@@ -5,6 +5,25 @@ BeeLlama extends. Run `llama-server --help` or `llama-cli --help` for the full
 upstream surface. See [BeeLlama features](beellama-features.md) for use cases,
 limits, and measurement guidance.
 
+## Tiered MoE experts
+
+Per-expert 2/3/4-bit tiers for `gemma4-moe28` are opt-in by a tiered GGUF file
+and by mode. The tier plan is produced outside the repo; see
+[moe-expert-tiers.md](moe-expert-tiers.md) for the schema and conversion flow.
+
+| Argument | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `--moe-tier-mode MODE` | `LLAMA_ARG_MOE_TIER_MODE` | `auto` | `auto` uses the native range op when every bank's backend supports it and otherwise refuses (never a silent CPU fallback); `native` requires it; `masked` uses the per-tier `.map`/`.mask` fallback and warns; `refuse` rejects tiered files. |
+| `--fail-on-fallback` (quantize) | — | off | Abort `llama-quantize` if any tensor requires a fallback type. |
+
+A tiered file requires a tier-aware build. The converter writes one `.perm`
+per projection (router id → bank slot), per-tier `.map`/`.mask` tables for
+masked mode, and the file-global `moe.tier_recipe` provenance key. Gate, up and
+down have independent orders, cuts and types; the range op writes at the ids
+pair index, so gate/up stay paired without a shared permutation. The router is
+never permuted. `--moe-tier-mode masked` is for bring-up and unsupported
+backends, not for calibration.
+
 ## KVarN cache types and SWA overrides
 
 KVarN values are `kvarn2`, `kvarn3`, `kvarn4`, `kvarn5`, `kvarn6`, and

@@ -34,6 +34,7 @@
 #include "ggml-cuda/kvarn-wht.cuh"
 #include "ggml-cuda/kvarn.cuh"
 #include "ggml-cuda/mmf.cuh"
+#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -1725,12 +1726,29 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
-    const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
+    const bool is_mul_mat_id  = (ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU) ||
+                                (ffn_up->op == GGML_OP_MUL_MAT_ID_RANGE && ffn_gate->op == GGML_OP_MUL_MAT_ID_RANGE && glu->op == GGML_OP_GLU);
+    const bool is_range       = ffn_up->op == GGML_OP_MUL_MAT_ID_RANGE;
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
+    }
+    if (is_range) {
+        // Independent per-projection orders are supported; fusing the two banks in
+        // one kernel is only valid when they select the same local bank slot.
+        if (ffn_gate->op != GGML_OP_MUL_MAT_ID_RANGE || ffn_up->src[3] || ffn_gate->src[3]) {
+            return false;
+        }
+        if (ffn_up->src[5] != ffn_gate->src[5]) {
+            return false;
+        }
+        for (int p : { 0, 4, 8 }) {
+            if (ggml_get_op_params_i32(ffn_up, p) != ggml_get_op_params_i32(ffn_gate, p)) {
+                return false;
+            }
+        }
     }
 
     const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -1853,7 +1871,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
-    if (tensor->op == GGML_OP_MUL_MAT_ID && dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
+    if ((tensor->op == GGML_OP_MUL_MAT_ID || tensor->op == GGML_OP_MUL_MAT_ID_RANGE) &&
+            dst->ne[2] > get_mmvq_mmid_max_batch(src0->type, cc)) {
         return false;
     }
 
@@ -2075,13 +2094,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t n_expert_used = ids->ne[0];
     const int64_t ne_get_rows = ne12 * n_expert_used;
 
-    std::vector<int32_t> ids_to_sorted_host;
-    ids_to_sorted_host.reserve(2*ne_get_rows);
+    std::vector<int32_t> ids_to_sorted_host(ne_get_rows);
     std::vector<int32_t> ids_from_sorted_host(ne_get_rows);
 
     ggml_cuda_pool_alloc<int32_t> ids_buf_dev(ctx.pool(), 2*ne_get_rows);
 
-    std::vector<int32_t> tokens_per_expert(ne02);
+    std::vector<int32_t> tokens_per_expert(ne02, 0);
 
     ggml_cuda_pool_alloc<char> src1_sorted(ctx.pool(), ne12*n_expert_used*ne10*ts_src1_sorted);
     ggml_cuda_pool_alloc<char>  dst_sorted(ctx.pool(), ne2 *n_expert_used* ne0*ts_dst_sorted);
@@ -2090,17 +2108,34 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
+    // Group the pairs by expert without assuming that a token's ids are distinct.
+    // A pair may legitimately repeat an expert (the range fallback sinks every
+    // unowned pair to the same local id), so every (token, slot) must get its own
+    // slot in the sorted list instead of one per (token, expert).
+    const auto ids_at = [&](int64_t i12, int64_t iex) {
+        return *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
+    };
+    for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            const int32_t expert_to_use = ids_at(i12, iex);
+            assert(expert_to_use >= 0 && expert_to_use < ne02);
+            tokens_per_expert[expert_to_use]++;
+        }
+    }
+
+    std::vector<int32_t> expert_cursor(ne02, 0);
+    for (int64_t i02 = 1; i02 < ne02; ++i02) {
+        expert_cursor[i02] = expert_cursor[i02 - 1] + tokens_per_expert[i02 - 1];
+    }
+
+    {
+        std::vector<int32_t> cursor = expert_cursor;
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
-                const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
-                if (expert_to_use == i02) {
-                    ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
-                    ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
-                    tokens_per_expert[i02]++;
-                    break;
-                }
+                const int32_t expert_to_use = ids_at(i12, iex);
+                const int32_t pos = cursor[expert_to_use]++;
+                ids_to_sorted_host[pos] = i12*ne11 + iex % ne11;
+                ids_from_sorted_host[i12*n_expert_used + iex] = pos;
             }
         }
     }
@@ -2174,6 +2209,252 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
+}
+
+// True when the quantized range path can use MMQ for this bank type/arch. The
+// batch-size part of ggml_cuda_should_use_mmq() is a cuBLAS perf heuristic; for the
+// range op MMQ is the device-resident owned-only path, so ask with ne11 = 0.
+static bool ggml_cuda_mmid_range_use_mmq(const ggml_tensor * op, const int cc) {
+    return ggml_cuda_should_use_mmq(op->src[0]->type, cc, /*ne11=*/0, /*n_experts=*/op->src[0]->ne[2]);
+}
+
+// [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+// Returns true when the GGML_OP_MUL_MAT_ID_RANGE path synchronizes the stream.
+static bool ggml_cuda_mul_mat_id_range_needs_sync(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return true;
+    }
+
+    // The range-aware MMVQ, MMQ and MMF compact paths are fully device-resident.
+    if (ggml_is_quantized(src0->type) && dst->src[2]->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+            ggml_cuda_should_use_mmvq(src0->type, cc, dst->src[2]->ne[1])) {
+        return false;
+    }
+    if (ggml_cuda_mmid_range_use_mmq(dst, cc)) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1, src1->ne[2], /*mul_mat_id=*/true)) {
+        return false;
+    }
+
+    // Generic fallback: it reuses ggml_cuda_mul_mat_id with device-side local ids.
+    return ggml_cuda_mul_mat_id_needs_sync(dst, cc);
+}
+
+// GGML_OP_MUL_MAT_ID_RANGE.
+//
+// Fast paths: range-aware MMQ (quantized banks, any batch) and range-aware MMF
+// (F16/F32/BF16 banks whose shape passes ggml_cuda_should_use_mmf). Both compact the
+// pairs on the device and only touch the pairs owned by this bank, so skipped pairs
+// stay untouched and the acc form needs no zero-fill or atomics.
+//
+// Fallback: map the router ids to local expert channels with a device kernel, run the
+// ordinary MUL_MAT_ID kernels into a scratch result and copy back only the owned pairs.
+// That fallback is correct for every bank type the MUL_MAT_ID dispatcher accepts; for
+// shapes where MUL_MAT_ID itself uses its host id sort (e.g. cuBLAS on pre-Turing at
+// large batch) the ids are still only sorted on the host, the matmuls stay on device.
+//
+// Gate/up+GLU is fused only when both range nodes select the same local bank slot:
+// identical perm pointer, lo/hi/n_expert and bank type/shape/stride. Independent
+// per-projection orders execute the two banks separately; this is deliberate because
+// one fused kernel cannot read two different permutations.
+static bool ggml_cuda_mul_mat_id_range_mmvq(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_cuda_mmid_range & range, int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+    const int64_t n_out         = dst->ne[0];
+    const int64_t n_pairs       = n_expert_used*n_tokens;
+
+    if (!ggml_is_quantized(src0->type) || n_tokens > MMVQ_MAX_BATCH_SIZE ||
+        !ggml_cuda_should_use_mmvq(src0->type, cc, n_tokens) ||
+        n_pairs == 0 || n_out == 0) {
+        return false;
+    }
+
+    ggml_cuda_pool_alloc<int32_t> local_ids(ctx.pool(), n_pairs);
+    ggml_cuda_mmid_range_map_ids((const int32_t *) ids->data, range, local_ids.get(),
+        n_expert_used, n_tokens, ids->nb[0], ids->nb[1], ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
+
+    ggml_tensor dst_tmp = *dst;
+    dst_tmp.data = scratch.ptr;
+
+    ggml_tensor ids_tmp = *ids;
+    ids_tmp.data  = local_ids.get();
+    ids_tmp.nb[0] = ggml_element_size(ids);
+    ids_tmp.nb[1] = ids_tmp.nb[0]*ids->ne[0];
+    ids_tmp.nb[2] = ids_tmp.nb[1]*ids->ne[1];
+    ids_tmp.nb[3] = ids_tmp.nb[2]*ids->ne[2];
+
+    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, &ids_tmp, &dst_tmp);
+
+    ggml_cuda_mmid_range_scatter((const int32_t *) ids->data, range, scratch.ptr, (float *) dst->data,
+        n_expert_used, n_tokens, n_out, ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], ctx.stream());
+    ggml_cuda_mmid_range_zero_invalid((const int32_t *) ids->data, range, (float *) dst->data,
+        n_expert_used, n_tokens, n_out, ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2], ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool ggml_cuda_mul_mat_id_range_glu(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * gate, const ggml_tensor * up, ggml_tensor * glu) {
+    if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+        return false;
+    }
+    if (!ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+        return false;
+    }
+    // The helper is called only for range nodes; the predicate above has checked that
+    // both banks use the same perm and the same [lo, hi) window.
+    const int lo       = ggml_get_op_params_i32(up, 0);
+    const int hi       = ggml_get_op_params_i32(up, 4);
+    const int n_expert = ggml_get_op_params_i32(up, 8);
+    const ggml_tensor * ids = up->src[2];
+    const ggml_tensor * perm = up->src[5];
+
+    const ggml_cuda_mmid_range range = {
+        perm ? (const int32_t *) perm->data : nullptr, n_expert, lo, hi, /*is_range =*/ true,
+    };
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+    const int64_t n_out         = glu->ne[0];
+    const int64_t n_pairs       = n_expert_used*n_tokens;
+    if (n_pairs == 0 || n_out == 0) {
+        return true;
+    }
+
+    ggml_cuda_pool_alloc<int32_t> local_ids(ctx.pool(), n_pairs);
+    ggml_cuda_mmid_range_map_ids((const int32_t *) ids->data, range, local_ids.get(),
+        n_expert_used, n_tokens, ids->nb[0], ids->nb[1], ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(glu));
+
+    ggml_tensor dst_tmp = *glu;
+    dst_tmp.data = scratch.ptr;
+
+    ggml_tensor ids_tmp = *ids;
+    ids_tmp.data  = local_ids.get();
+    ids_tmp.nb[0] = ggml_element_size(ids);
+    ids_tmp.nb[1] = ids_tmp.nb[0]*ids->ne[0];
+    ids_tmp.nb[2] = ids_tmp.nb[1]*ids->ne[1];
+    ids_tmp.nb[3] = ids_tmp.nb[2]*ids->ne[2];
+
+    ggml_cuda_mm_fusion_args_host fusion{};
+    fusion.gate      = gate->src[0];
+    fusion.glu_op    = ggml_get_glu_op(glu);
+    fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+    ggml_cuda_mul_mat_vec_q(ctx, up->src[0], up->src[1], &ids_tmp, &dst_tmp, &fusion);
+
+    ggml_cuda_mmid_range_scatter((const int32_t *) ids->data, range, scratch.ptr, (float *) glu->data,
+        n_expert_used, n_tokens, n_out, ids->nb[0], ids->nb[1], glu->nb[1], glu->nb[2], ctx.stream());
+    ggml_cuda_mmid_range_zero_invalid((const int32_t *) ids->data, range, (float *) glu->data,
+        n_expert_used, n_tokens, n_out, ids->nb[0], ids->nb[1], glu->nb[1], glu->nb[2], ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static void ggml_cuda_mul_mat_id_range(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * perm = dst->src[5];
+
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type  == GGML_TYPE_I32);
+    GGML_ASSERT(!perm || perm->type == GGML_TYPE_I32);
+
+    const int lo       = ggml_get_op_params_i32(dst, 0);
+    const int hi       = ggml_get_op_params_i32(dst, 4);
+    const int n_expert = ggml_get_op_params_i32(dst, 8);
+
+    GGML_ASSERT(0 <= lo && lo < hi && hi <= n_expert);
+    GGML_ASSERT(src0->ne[2] == hi - lo);
+
+    const ggml_cuda_mmid_range range = {
+        perm ? (const int32_t *) perm->data : nullptr, n_expert, lo, hi, /*is_range =*/ true,
+    };
+
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+    const int64_t n_out         = dst->ne[0];
+    const int64_t n_pairs       = n_expert_used*n_tokens;
+
+    if (n_pairs == 0 || n_out == 0) {
+        return;
+    }
+
+    const int64_t ids_nb0 = ids->nb[0];
+    const int64_t ids_nb1 = ids->nb[1];
+    const int64_t dst_nb1 = dst->nb[1];
+    const int64_t dst_nb2 = dst->nb[2];
+
+    if (ggml_cuda_mul_mat_id_range_mmvq(ctx, dst, range, cc)) {
+        return;
+    }
+
+    if (ggml_cuda_mmid_range_use_mmq(dst, cc)) {
+        ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, &range);
+        // Unowned pairs are excluded from the compact expert lists, so only the
+        // invalid raw ids still need their release zero-fill.
+        ggml_cuda_mmid_range_zero_invalid((const int32_t *) ids->data, range, (float *) dst->data,
+            n_expert_used, n_tokens, n_out, ids_nb0, ids_nb1, dst_nb1, dst_nb2, ctx.stream());
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (ggml_cuda_should_use_mmf(src0->type, cc, WARP_SIZE, src0->ne, src0->nb, src1, src1->ne[2], /*mul_mat_id=*/true)) {
+        ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst, &range);
+        ggml_cuda_mmid_range_zero_invalid((const int32_t *) ids->data, range, (float *) dst->data,
+            n_expert_used, n_tokens, n_out, ids_nb0, ids_nb1, dst_nb1, dst_nb2, ctx.stream());
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    // Generic device-resident fallback: map the router ids to local expert channels on
+    // the device, run the existing MUL_MAT_ID kernels into a scratch result, then copy
+    // only the pairs owned by this bank. Neither the ids nor the matmul go through the
+    // host; skipped pairs are never written.
+    ggml_cuda_pool_alloc<int32_t> local_ids(ctx.pool(), n_pairs);
+    ggml_cuda_mmid_range_map_ids((const int32_t *) ids->data, range, local_ids.get(),
+        n_expert_used, n_tokens, ids_nb0, ids_nb1, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
+
+    ggml_tensor dst_tmp = *dst;
+    dst_tmp.data = scratch.ptr;
+
+    // local_ids is a dense [n_expert_used, n_tokens] buffer; do not inherit a
+    // padded/views stride from the original ids tensor.
+    ggml_tensor ids_tmp = *ids;
+    ids_tmp.data  = local_ids.get();
+    ids_tmp.nb[0] = ggml_element_size(ids);
+    ids_tmp.nb[1] = ids_tmp.nb[0]*ids->ne[0];
+    ids_tmp.nb[2] = ids_tmp.nb[1]*ids->ne[1];
+    ids_tmp.nb[3] = ids_tmp.nb[2]*ids->ne[2];
+
+    dst_tmp.src[2] = &ids_tmp;
+
+    ggml_cuda_mul_mat_id(ctx, &dst_tmp);
+
+    ggml_cuda_mmid_range_scatter((const int32_t *) ids->data, range, scratch.ptr, (float *) dst->data,
+        n_expert_used, n_tokens, n_out, ids_nb0, ids_nb1, dst_nb1, dst_nb2, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -2376,6 +2657,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT_ID:
             ggml_cuda_mul_mat_id(ctx, dst);
+            break;
+        case GGML_OP_MUL_MAT_ID_RANGE:
+            ggml_cuda_mul_mat_id_range(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
@@ -2719,9 +3003,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-        if (node->op == GGML_OP_MUL_MAT_ID) {
+        if (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_MUL_MAT_ID_RANGE) {
             const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-            if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
+            const bool needs_sync = node->op == GGML_OP_MUL_MAT_ID
+                ? ggml_cuda_mul_mat_id_needs_sync(node, cc)
+                : ggml_cuda_mul_mat_id_range_needs_sync(node, cc);
+            if (needs_sync) {
                 // the mul_mat_id fallback path synchronizes the stream, so we cannot use CUDA graphs
                 // ref: https://github.com/ggml-org/llama.cpp/pull/18958
                 use_cuda_graph = false;
@@ -3347,6 +3634,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     std::initializer_list<enum ggml_op> mul_mat_id_bias_glu_ops = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_GLU };
 
     std::initializer_list<enum ggml_op> mul_mat_id_glu_ops = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+    std::initializer_list<enum ggml_op> mul_mat_id_range_glu_ops = { GGML_OP_MUL_MAT_ID_RANGE, GGML_OP_MUL_MAT_ID_RANGE, GGML_OP_GLU };
     std::initializer_list<enum ggml_op> mul_mat_glu_ops    = { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
 
     if ((is_equal(mul_mat_bias_glu_ops, ops) || is_equal(mul_mat_id_bias_glu_ops, ops)) &&
@@ -3363,7 +3651,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
-    if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
+    if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_id_range_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
         ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
         const ggml_tensor * ffn_gate = cgraph->nodes[node_idx];
         const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
@@ -3876,6 +4164,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     };
 
     // gate + glu + up, with optional scale/bias on both lanes.
+    if (node->op == GGML_OP_MUL_MAT_ID_RANGE &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID_RANGE, GGML_OP_MUL_MAT_ID_RANGE, GGML_OP_GLU }, {})) {
+        ggml_tensor * glu  = cgraph->nodes[i + 2];
+        ggml_tensor * gate = glu->src[0];
+        ggml_tensor * up   = glu->src[1];
+        if (ggml_cuda_mul_mat_id_range_glu(*cuda_ctx, gate, up, glu)) {
+            return 2;
+        }
+    }
+
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
 
@@ -5547,6 +5845,132 @@ static bool ggml_backend_cuda_memory_checkpoint(
 }
 
 // TODO: move these functions here
+// Bank types accepted by the CUDA MUL_MAT_ID dispatch; MUL_MAT_ID_RANGE reuses the
+// same kernels and therefore the same type set.
+static bool ggml_cuda_mul_mat_id_bank_type_supported(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q8_K:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_BF16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Conservative gate for GGML_OP_MUL_MAT_ID_RANGE. Shapes that do not satisfy the
+// per-pair contract are rejected so the scheduler never routes them to CUDA and
+// then silently falls back to the CPU.
+static bool ggml_cuda_mul_mat_id_range_supported(const ggml_tensor * op) {
+    const ggml_tensor * as   = op->src[0];
+    const ggml_tensor * b    = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+    const ggml_tensor * root = op->src[3];
+    const ggml_tensor * perm = op->src[5];
+
+    if (!as || !b || !ids) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (perm && (perm->type != GGML_TYPE_I32 || !ggml_is_contiguous(perm))) {
+        return false;
+    }
+
+    const int lo       = ggml_get_op_params_i32(op, 0);
+    const int hi       = ggml_get_op_params_i32(op, 4);
+    const int n_expert = ggml_get_op_params_i32(op, 8);
+
+    if (!(0 <= lo && lo < hi && hi <= n_expert)) {
+        return false;
+    }
+    if (as->ne[2] != hi - lo) {
+        return false;
+    }
+    if (perm && ggml_nelements(perm) != n_expert) {
+        return false;
+    }
+
+    if (as->nb[0] != ggml_element_size(as) || b->nb[0] != ggml_element_size(b) ||
+            ids->nb[0] != ggml_element_size(ids)) {
+        return false;
+    }
+    if (as->ne[3] != 1 || b->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
+        return false;
+    }
+    if (ids->ne[1] != b->ne[2] || as->ne[0] != b->ne[0]) {
+        return false;
+    }
+    if (b->ne[1] == 0 || ids->ne[0] % b->ne[1] != 0) {
+        return false;
+    }
+    if (op->ne[0] != as->ne[1] || op->ne[1] != ids->ne[0] || op->ne[2] != b->ne[2] || op->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(op)) {
+        return false;
+    }
+    // The MUL_MAT_ID kernels assume these channel strides are whole multiples.
+    if (b->nb[1] == 0 || b->nb[2] % b->nb[1] != 0) {
+        return false;
+    }
+    if (op->nb[1] == 0 || op->nb[2] % op->nb[1] != 0) {
+        return false;
+    }
+
+    // mm_ids_helper packs ids pair/token indices into 10/22 bits.
+    if (ids->ne[0] >= (1 << 10) || ids->ne[1] >= (1 << 22)) {
+        return false;
+    }
+    // Kernel grids: one block per pair for the range helper kernels and one grid.y
+    // entry per local expert for MMF.
+    if (ids->ne[0]*ids->ne[1] > INT32_MAX || as->ne[2] > 65535) {
+        return false;
+    }
+
+    if (root != nullptr) {
+        if (op->view_src != root || op->view_offs != 0) {
+            return false;
+        }
+        if (root->type != GGML_TYPE_F32 || !ggml_is_contiguous(root)) {
+            return false;
+        }
+        if (root->ne[0] != op->ne[0] || root->ne[1] != op->ne[1] ||
+                root->ne[2] != op->ne[2] || root->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    return ggml_cuda_mul_mat_id_bank_type_supported(as->type);
+}
+
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
@@ -5640,41 +6064,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     }
                 }
 #endif // GGML_USE_MUSA
-                switch (a->type) {
-                    case GGML_TYPE_F32:
-                    case GGML_TYPE_F16:
-                    case GGML_TYPE_Q1_0:
-                    case GGML_TYPE_Q2_0:
-                    case GGML_TYPE_PQ2_0:
-                    case GGML_TYPE_PTQ1_0:
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q8_0:
-                    case GGML_TYPE_MXFP4:
-                    case GGML_TYPE_NVFP4:
-                    case GGML_TYPE_Q2_K:
-                    case GGML_TYPE_Q3_K:
-                    case GGML_TYPE_Q4_K:
-                    case GGML_TYPE_Q5_K:
-                    case GGML_TYPE_Q6_K:
-                    case GGML_TYPE_Q8_K:
-                    case GGML_TYPE_IQ1_M:
-                    case GGML_TYPE_IQ1_S:
-                    case GGML_TYPE_IQ2_S:
-                    case GGML_TYPE_IQ2_XS:
-                    case GGML_TYPE_IQ2_XXS:
-                    case GGML_TYPE_IQ3_S:
-                    case GGML_TYPE_IQ3_XXS:
-                    case GGML_TYPE_IQ4_NL:
-                    case GGML_TYPE_IQ4_XS:
-                    case GGML_TYPE_BF16:
-                        return true;
-                    default:
-                        return false;
-                }
+                return ggml_cuda_mul_mat_id_bank_type_supported(a->type);
             } break;
+        case GGML_OP_MUL_MAT_ID_RANGE:
+#ifdef GGML_USE_MUSA
+            {
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                const ggml_tensor * b = op->src[1];
+                if (b->ne[2]*b->ne[3] > 1 && GGML_CUDA_CC_IS_QY2(cc) &&
+                        op->src[0]->type == GGML_TYPE_Q2_K && b->type == GGML_TYPE_F32) {
+                    return false;
+                }
+            }
+#endif
+            return ggml_cuda_mul_mat_id_range_supported(op);
         case GGML_OP_OUT_PROD:
             if (op->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;
@@ -6126,6 +6529,7 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
         case GGML_OP_MUL_MAT:
             return op->ne[1];
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_RANGE:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
             return op->ne[2];

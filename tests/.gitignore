@@ -3,6 +3,7 @@
 !snapshots/
 !graph-snapshots/
 !fusion/
+!tier-plan/
 *.o
 ggml-common.h
 **/*.swp

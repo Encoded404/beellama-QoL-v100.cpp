@@ -168,6 +168,20 @@ def parse_args() -> argparse.Namespace:
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
+    parser.add_argument(
+        "--expert-tiers", type=Path, default=None,
+        help=(
+            "external per-expert tier plan (beellama.expert-tiers.v3 or a per-projection "
+            "v2 plan); supported by gemma4-moe28"
+        ),
+    )
+    parser.add_argument(
+        "--validate-tiers", action="store_true",
+        help=(
+            "validate --expert-tiers against the model config, print per-projection K, "
+            "cuts, counts, bytes and the perm bijection check, then exit without writing"
+        ),
+    )
 
     parser.add_argument(
         "--fuse-qkv", action="store_true",
@@ -185,6 +199,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if not args.print_supported_models and args.model is None:
         parser.error("the following arguments are required: model")
+    if args.validate_tiers and args.expert_tiers is None:
+        parser.error("--validate-tiers requires --expert-tiers FILE")
     return args
 
 
@@ -303,6 +319,25 @@ def main() -> None:
             if args.mtp:
                 model_class.mtp_only = True
 
+        tier_plan_path: Path | None = Path(args.expert_tiers) if args.expert_tiers is not None else None
+        if tier_plan_path is not None:
+            if not model_class.supports_expert_tiers:
+                logger.error("--expert-tiers is not supported for %s; only gemma4-moe28 consumes a tier plan",
+                             model_class.__name__)
+                sys.exit(1)
+            if not tier_plan_path.is_file():
+                logger.error("Error: tier plan %s is not a file", tier_plan_path)
+                sys.exit(1)
+            if args.validate_tiers:
+                # dry run: validate, report, and return before a writer or output exists
+                try:
+                    _, report = model_class.validate_tier_plan_file(tier_plan_path, hparams)
+                except ValueError as exc:
+                    logger.error("invalid tier plan: %s", exc)
+                    sys.exit(1)
+                print(report)
+                return
+
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
                                      eager=args.no_lazy,
@@ -316,6 +351,7 @@ def main() -> None:
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
                                      fp8_as_q8=args.fp8_as_q8,
                                      fuse_qkv=args.fuse_qkv,
+                                     expert_tiers=tier_plan_path,
                                      )
 
         if args.vocab_only:

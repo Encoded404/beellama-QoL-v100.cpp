@@ -569,7 +569,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
     // if we return true, a follow-up call will be made with ask=false in which we can do the actual collection
     if (ask) {
-        if (t->op == GGML_OP_MUL_MAT_ID) { return true; } // collect all indirect matrix multiplications
+        if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE) { return true; } // collect all indirect matrix multiplications
         if (t->op != GGML_OP_MUL_MAT) { return false; }
         // why are small batches ignored (<16 tokens)?
         if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32) { return false; }
@@ -596,7 +596,23 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
-    if (t->op == GGML_OP_MUL_MAT_ID) {
+    if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE) {
+        const bool is_range = t->op == GGML_OP_MUL_MAT_ID_RANGE;
+        int lo = 0;
+        int hi = 0;
+        int n_expert = 0;
+        std::vector<int32_t> perm;
+        if (is_range) {
+            // lo/hi/n_expert are stored at int32 indices 0/4/8, not packed
+            const int32_t * p = (const int32_t *) t->op_params;
+            lo       = p[0];
+            hi       = p[4];
+            n_expert = p[8];
+            if (t->src[5]) {
+                perm.resize(n_expert);
+                ggml_backend_tensor_get(t->src[5], perm.data(), 0, perm.size()*sizeof(int32_t));
+            }
+        }
         //   ids  -> [n_experts_used, n_tokens]
         //   src1 -> [cols, n_expert_used, n_tokens]
         const ggml_tensor * ids = t->src[2];
@@ -647,7 +663,18 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         std::vector<uint8_t> touched(n_as, 0);
         for (int64_t idx = 0; idx < n_ids; ++idx) {
             for (int64_t row = 0; row < n_tokens; ++row) {
-                const int32_t ex = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
+                const int32_t raw = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
+                int32_t ex = raw;
+                if (is_range) {
+                    if (raw < 0 || raw >= n_expert) {
+                        continue;
+                    }
+                    const int32_t slot = perm.empty() ? raw : perm[raw];
+                    if (slot < lo || slot >= hi) {
+                        continue;
+                    }
+                    ex = slot - lo;
+                }
                 GGML_ASSERT(ex >= 0 && ex < n_as);  // sanity check
                 const int64_t i11 = idx % src1->ne[1];
                 const float * x = (const float *) (data + i11 * src1->nb[1] + row * src1->nb[2]);

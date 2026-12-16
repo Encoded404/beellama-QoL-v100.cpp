@@ -2312,6 +2312,70 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_lora_mm_id_tiered(
+          const llama_expert_bank & bank,
+                ggml_tensor * cur,
+                ggml_tensor * ids,
+                ggml_tensor * w_s) const {
+    GGML_ASSERT(!bank.tiers.empty());
+    GGML_ASSERT(bank.offsets.size() == bank.tiers.size() + 1);
+
+    if (!bank.tiered()) {
+        return build_lora_mm_id(bank.tiers[0], cur, ids, w_s);
+    }
+
+    const int64_t n_expert = bank.n_expert();
+
+    ggml_tensor * dst  = nullptr;
+    ggml_tensor * prev = nullptr;
+
+    if (cparams.moe_tier_mode == LLAMA_MOE_TIER_MODE_MASKED) {
+        GGML_ASSERT(bank.masked_ready());
+        const int64_t n_tokens = cur->ne[2];
+        for (size_t t = 0; t < bank.tiers.size(); ++t) {
+            ggml_tensor * map  = bank.maps[t];
+            ggml_tensor * mask = bank.masks[t];
+            GGML_ASSERT(map && mask);
+
+            ggml_tensor * map4 = ggml_repeat_4d(ctx0,
+                    ggml_reshape_3d(ctx0, map, 1, n_expert, 1), 1, n_expert, n_tokens, 1);
+            ggml_tensor * mask4 = ggml_repeat_4d(ctx0,
+                    ggml_reshape_3d(ctx0, mask, 1, n_expert, 1), 1, n_expert, n_tokens, 1);
+            ggml_tensor * ids_t = ggml_reshape_2d(ctx0,
+                    ggml_get_rows(ctx0, map4, ids), ids->ne[0], n_tokens);
+            ggml_tensor * m_t = ggml_get_rows(ctx0, mask4, ids);
+
+            ggml_tensor * y = ggml_mul_mat_id(ctx0, bank.tiers[t], cur, ids_t);
+            y = ggml_mul(ctx0, y, m_t);
+            dst = dst ? ggml_add(ctx0, dst, y) : y;
+        }
+        prev = nullptr;
+    } else {
+        for (size_t t = 0; t < bank.tiers.size(); ++t) {
+            const int lo = (int) bank.offsets[t];
+            const int hi = (int) bank.offsets[t + 1];
+            if (t == 0) {
+                dst = ggml_mul_mat_id_range(ctx0, bank.tiers[t], cur, ids, bank.perm, (int) n_expert, lo, hi);
+            } else {
+                prev = ggml_mul_mat_id_range_acc(ctx0, bank.tiers[t], cur, ids, bank.perm, dst,
+                        (int) n_expert, lo, hi, prev);
+            }
+        }
+    }
+
+    if (w_s) {
+        // the routed scale is indexed by router id, never by bank slot
+        const int64_t n_scale = w_s->ne[0];
+        const int64_t n_tokens = cur->ne[2];
+        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_scale, 1);
+        s = ggml_repeat_4d(ctx0, s, 1, n_scale, n_tokens, 1);
+        s = ggml_get_rows(ctx0, s, ids);
+        dst = ggml_mul(ctx0, dst, s);
+    }
+
+    return prev ? prev : dst;
+}
+
 ggml_tensor * llm_graph_context::build_norm(
          ggml_tensor * cur,
          ggml_tensor * mw,
@@ -2697,7 +2761,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * up_exps_s,
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
-         ggml_tensor * selected_experts_in) const {
+         ggml_tensor * selected_experts_in,
+         const llama_expert_bank * up_bank,
+         const llama_expert_bank * gate_bank,
+         const llama_expert_bank * down_bank) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2718,7 +2785,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         up_exps_s,
         gate_exps_s,
         down_exps_s,
-        selected_experts_in
+        selected_experts_in,
+        up_bank,
+        gate_bank,
+        down_bank
     );
 }
 
@@ -2746,7 +2816,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * up_exps_s,
          ggml_tensor * gate_exps_s,
          ggml_tensor * down_exps_s,
-         ggml_tensor * selected_experts_in) const {
+         ggml_tensor * selected_experts_in,
+         const llama_expert_bank * up_bank,
+         const llama_expert_bank * gate_bank,
+         const llama_expert_bank * down_bank) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -2926,6 +2999,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * experts = nullptr;
 
     if (gate_up_exps) {
+        GGML_ASSERT(up_bank == nullptr && gate_bank == nullptr && down_bank == nullptr);
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
         cb(gate_up, "ffn_moe_gate_up", il);
@@ -2946,7 +3020,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
     } else {
         // separate gate and up path
-        up = build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
+        up = up_bank && up_bank->tiered()
+            ? build_lora_mm_id_tiered(*up_bank, cur, selected_experts, up_exps_s)
+            : build_lora_mm_id(up_exps, cur, selected_experts, up_exps_s); // [n_ff, n_expert_used, n_tokens]
         cb(up, "ffn_moe_up", il);
 
         if (up_exps_s) {
@@ -2959,7 +3035,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         if (gate_exps) {
-            cur = build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
+            cur = gate_bank && gate_bank->tiered()
+                ? build_lora_mm_id_tiered(*gate_bank, cur, selected_experts, gate_exps_s)
+                : build_lora_mm_id(gate_exps, cur, selected_experts, gate_exps_s); // [n_ff, n_expert_used, n_tokens]
             cb(cur, "ffn_moe_gate", il);
         } else {
             cur = up;
@@ -3060,7 +3138,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             GGML_ABORT("fatal error");
     }
 
-    experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
+    experts = down_bank && down_bank->tiered()
+        ? build_lora_mm_id_tiered(*down_bank, cur, selected_experts, down_exps_s)
+        : build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
     if (arch == LLM_ARCH_MISTRAL4) {
         // src1 can exceed F16 range
         ggml_prec_set_src(experts, GGML_PREC_F32, 1);

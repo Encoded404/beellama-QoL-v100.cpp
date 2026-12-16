@@ -88,6 +88,7 @@ void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
 }
 
 void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
+    ml->get_key("moe.tier_recipe", model->moe_tier_recipe, false);
     LLAMA_LOAD_LOCALS;
 
     const uint32_t n_embd_per_layer = hparams.n_embd_per_layer;
@@ -188,10 +189,93 @@ void llama_model_gemma4::load_arch_tensors(llama_model_loader &) {
             // a converter may omit an all-zero router bias
             layer.ffn_gate_inp_b = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
 
-            // experts partition the dense intermediate width, stored as [in, out, expert]
-            layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd, n_ff_exp_cur, n_expert}, 0);
-            layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp_cur, n_expert}, 0);
-            layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp_cur, n_embd, n_expert}, 0);
+            // experts partition the dense intermediate width, stored as [in, out, expert].
+            // A tiered file stores tier 0 with fewer experts; read its ne[2] first.
+            auto load_bank = [&](llm_tensor base, llm_tensor tier, llm_tensor perm_t,
+                                 llm_tensor map_t, llm_tensor mask_t,
+                                 llm_tensor tmap_t, llm_tensor tmask_t,
+                                 int64_t width, int64_t height, struct ggml_tensor ** base_out) -> llama_expert_bank {
+                llama_expert_bank bank;
+
+                const std::string base_name = tn(base, "weight", i).str();
+                const struct ggml_tensor * meta0 = ml->get_tensor_meta(base_name.c_str());
+                const int64_t n0 = meta0 ? meta0->ne[2] : n_expert;
+
+                *base_out = create_tensor(tn(base, "weight", i), {width, height, n0}, 0);
+                bank.tiers.push_back(*base_out);
+                bank.offsets.push_back(0);
+                bank.offsets.push_back(n0);
+
+                bool gap = false;
+                for (int t = 1; t <= 7; ++t) {
+                    const std::string name = tn(tier, "weight", i, t).str();
+                    const struct ggml_tensor * meta = ml->get_tensor_meta(name.c_str());
+                    if (!meta) {
+                        gap = true;
+                        continue;
+                    }
+                    if (gap) {
+                        throw std::runtime_error(format("gemma4-moe28: tier gap in %s at _t%d", base_name.c_str(), t));
+                    }
+                    if (meta->ne[2] <= 0) {
+                        throw std::runtime_error(format("gemma4-moe28: empty tier _t%d in %s", t, base_name.c_str()));
+                    }
+                    struct ggml_tensor * tt = create_tensor(tn(tier, "weight", i, t),
+                            {width, height, meta->ne[2]}, 0);
+                    bank.tiers.push_back(tt);
+                    bank.offsets.push_back(bank.offsets.back() + meta->ne[2]);
+                }
+
+                bank.perm = create_tensor(tn(perm_t, "perm", i), {1, n_expert}, TENSOR_NOT_REQUIRED);
+
+                for (size_t t = 0; t < bank.tiers.size(); ++t) {
+                    const llm_tensor me = t == 0 ? map_t  : tmap_t;
+                    const llm_tensor ke = t == 0 ? mask_t : tmask_t;
+                    const int xid = (int) t;
+                    struct ggml_tensor * map  = create_tensor(tn(me, "map",  i, xid), {1, n_expert}, TENSOR_NOT_REQUIRED);
+                    struct ggml_tensor * mask = create_tensor(tn(ke, "mask", i, xid), {1, n_expert}, TENSOR_NOT_REQUIRED);
+                    bank.maps.push_back(map);
+                    bank.masks.push_back(mask);
+                }
+
+                if (bank.offsets.back() != n_expert) {
+                    throw std::runtime_error(format("gemma4-moe28: expert bank %s has %lld experts, expected %lld",
+                                base_name.c_str(), (long long) bank.offsets.back(), (long long) n_expert));
+                }
+                if (bank.tiers.size() > 8) {
+                    throw std::runtime_error(format("gemma4-moe28: expert bank %s has %zu tiers, limit 8",
+                                base_name.c_str(), bank.tiers.size()));
+                }
+                for (size_t t = 0; t < bank.tiers.size(); ++t) {
+                    if (bank.tiers[t]->ne[0] != width || bank.tiers[t]->ne[1] != height) {
+                        throw std::runtime_error(format("gemma4-moe28: tier %zu of %s has mismatched shape",
+                                    t, base_name.c_str()));
+                    }
+                    if (bank.offsets[t+1] <= bank.offsets[t]) {
+                        throw std::runtime_error(format("gemma4-moe28: empty tier %zu of %s", t, base_name.c_str()));
+                    }
+                }
+                if (bank.perm && ggml_nelements(bank.perm) != n_expert) {
+                    throw std::runtime_error(format("gemma4-moe28: %s.perm has wrong length", base_name.c_str()));
+                }
+                if (bank.tiered()) {
+                    model->moe_tiered = true;
+                }
+                return bank;
+            };
+
+            layer.ffn_gate_exps_bank = load_bank(LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_GATE_EXPS_TIER,
+                    LLM_TENSOR_FFN_GATE_EXPS_PERM, LLM_TENSOR_FFN_GATE_EXPS_MAP, LLM_TENSOR_FFN_GATE_EXPS_MASK,
+                    LLM_TENSOR_FFN_GATE_EXPS_TIER_MAP, LLM_TENSOR_FFN_GATE_EXPS_TIER_MASK,
+                    n_embd, n_ff_exp_cur, &layer.ffn_gate_exps);
+            layer.ffn_up_exps_bank = load_bank(LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_UP_EXPS_TIER,
+                    LLM_TENSOR_FFN_UP_EXPS_PERM, LLM_TENSOR_FFN_UP_EXPS_MAP, LLM_TENSOR_FFN_UP_EXPS_MASK,
+                    LLM_TENSOR_FFN_UP_EXPS_TIER_MAP, LLM_TENSOR_FFN_UP_EXPS_TIER_MASK,
+                    n_embd, n_ff_exp_cur, &layer.ffn_up_exps);
+            layer.ffn_down_exps_bank = load_bank(LLM_TENSOR_FFN_DOWN_EXPS, LLM_TENSOR_FFN_DOWN_EXPS_TIER,
+                    LLM_TENSOR_FFN_DOWN_EXPS_PERM, LLM_TENSOR_FFN_DOWN_EXPS_MAP, LLM_TENSOR_FFN_DOWN_EXPS_MASK,
+                    LLM_TENSOR_FFN_DOWN_EXPS_TIER_MAP, LLM_TENSOR_FFN_DOWN_EXPS_TIER_MASK,
+                    n_ff_exp_cur, n_embd, &layer.ffn_down_exps);
         } else {
             // MoE router
             layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
@@ -402,7 +486,11 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
                     LLM_FFN_GELU, true,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    il,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    &model.layers[il].ffn_up_exps_bank,
+                    &model.layers[il].ffn_gate_exps_bank,
+                    &model.layers[il].ffn_down_exps_bank);
             cb(cur, "ffn_moe_out", il);
         } else if (is_moe_layer) {
             // MLP (shared exp)

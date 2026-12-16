@@ -131,6 +131,25 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-gemma4-moe28-parity.py
                 --perplexity $<TARGET_FILE:llama-perplexity>)
     set_property(TEST test-gemma4-moe28-parity PROPERTY LABELS main)
+    # the subprocess llama-perplexity runs need an uncontended CPU; parallel
+    # ctest can otherwise observe a missing final estimate from the same model
+    set_property(TEST test-gemma4-moe28-parity PROPERTY RUN_SERIAL TRUE)
+
+    # tiered banks must reach the imatrix collector (op_params offsets)
+    add_test(
+        NAME test-gemma4-moe28-imatrix
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test-gemma4-moe28-imatrix.py
+                --imatrix $<TARGET_FILE:llama-imatrix>)
+    set_property(TEST test-gemma4-moe28-imatrix PROPERTY LABELS main)
+
+    # external tier-plan contract only (schema/normalization/dry run); no torch, no
+    # checkpoint and no GPU, so it covers the ingestion side on a CPU-only build
+    add_test(
+        NAME test-tier-plan-validation
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/test_tier_plan_validation.py)
+    set_property(TEST test-tier-plan-validation PROPERTY LABELS main)
 
     foreach(meta_static_test IN ITEMS
             meta-context-headroom
@@ -712,6 +731,7 @@ endif()
 llama_build(test-backend-ops.cpp)
 
 llama_build_and_test(test-tiled-mulmat.cpp)
+llama_build_and_test(test-mul-mat-id-range.cpp)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model")

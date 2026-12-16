@@ -2,15 +2,25 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 from typing import Callable, Iterable, TYPE_CHECKING, Sequence
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
     from torch import Tensor
 
 from .base import MmprojModel, ModelBase, TextModel, gguf, logger
+from .expert_tiers import (
+    TENSOR_TYPES_FILENAME,
+    TIER_RECIPE_KEY,
+    TIER_REPORT_FILENAME,
+    TierPlan,
+    format_validation_report,
+    load_tier_plan,
+)
 from .qwen import DFlashModel
 
 
@@ -856,17 +866,91 @@ class Gemma4Moe28Model(Gemma4Model):
         "up_proj":   gguf.MODEL_TENSOR.FFN_UP_EXP,
         "down_proj": gguf.MODEL_TENSOR.FFN_DOWN_EXP,
     }
+    _PROJ_PLAN = {
+        "gate_proj": "gate",
+        "up_proj":   "up",
+        "down_proj": "down",
+    }
+    _PLAN_PROJ_KEY = {
+        "gate": gguf.MODEL_TENSOR.FFN_GATE_EXP,
+        "up":   gguf.MODEL_TENSOR.FFN_UP_EXP,
+        "down": gguf.MODEL_TENSOR.FFN_DOWN_EXP,
+    }
+
+    supports_expert_tiers = True
+    _tier_plan: TierPlan | None = None
+    _tier_bank_dims: dict[str, tuple[int, int]] | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # (layer, proj) -> expert index -> per-expert tensor, stacked once complete
         self._bank_parts: dict[tuple[int, str], dict[int, Tensor]] = {}
+        self._tier_plan = None
+        self._tier_bank_dims = None
+        if self.expert_tiers is not None:
+            self._tier_plan, self._tier_bank_dims = self.load_tier_plan_for_hparams(
+                Path(self.expert_tiers), self.hparams)
+            for warning in self._tier_plan.warnings:
+                logger.warning("tier plan: %s", warning)
+            logger.info("gemma4-moe28: tier plan %s, %d layers, recipe %s",
+                        self.expert_tiers, len(self._tier_plan.layers), self._tier_plan.recipe)
 
-    def _n_expert(self) -> int:
-        n_expert = self.find_hparam(["num_experts", "num_local_experts", "moe_num_experts"], optional=True)
+    @staticmethod
+    def tier_plan_geometry(hparams: dict) -> tuple[int, int, dict[str, tuple[int, int]]]:
+        """
+        ``(n_expert, n_layer, bank_dims)`` for a gemma4-moe28 config.
+
+        ``bank_dims[P]`` is ``(ne[0], ne[1])`` of the stacked bank in ggml order:
+        gate/up contract over the embedding width, down contracts over the expert
+        width.  A palette type's block size must divide ``ne[0]``.
+        """
+        if isinstance(hparams.get("text_config"), dict):
+            # TextModel merges this before conversion; the dry run only has the raw config
+            hparams = {**hparams, **hparams["text_config"]}
+        n_expert = next((hparams[key] for key in
+                         ("num_experts", "num_local_experts", "moe_num_experts") if key in hparams), None)
         if not n_expert:
             raise ValueError("config.json declares no expert count (num_experts)")
-        return int(n_expert)
+        n_layer = next((hparams[key] for key in
+                        ("n_layers", "num_hidden_layers", "n_layer", "num_layers") if key in hparams), None)
+        if n_layer is None:
+            raise ValueError("config.json declares no layer count (num_hidden_layers)")
+        n_embd = next((hparams[key] for key in ("hidden_size", "n_embd", "dim") if key in hparams), None)
+        if n_embd is None:
+            raise ValueError("config.json declares no embedding width (hidden_size)")
+        n_ff_exp = next((hparams[key] for key in
+                         ("expert_intermediate_size", "moe_intermediate_size") if key in hparams), None)
+        if not n_ff_exp:
+            raise ValueError("config.json declares no expert width (expert_intermediate_size)")
+
+        n_expert, n_layer, n_embd, n_ff_exp = map(int, (n_expert, n_layer, n_embd, n_ff_exp))
+        return n_expert, n_layer, {
+            "gate": (n_embd, n_ff_exp),
+            "up":   (n_embd, n_ff_exp),
+            "down": (n_ff_exp, n_embd),
+        }
+
+    @classmethod
+    def load_tier_plan_for_hparams(
+        cls, path: Path, hparams: dict,
+    ) -> tuple[TierPlan, dict[str, tuple[int, int]]]:
+        n_expert, n_layer, bank_dims = cls.tier_plan_geometry(hparams)
+        plan = load_tier_plan(
+            path,
+            expected_n_expert=n_expert,
+            expected_layer_count=n_layer,
+            bank_dims=bank_dims,
+        )
+        return plan, bank_dims
+
+    @classmethod
+    def validate_tier_plan_file(cls, path: Path, hparams: dict) -> tuple[TierPlan, str]:
+        """Load and validate a plan for a dry run; returns (plan, report text)."""
+        plan, bank_dims = cls.load_tier_plan_for_hparams(path, hparams)
+        return plan, format_validation_report(plan, path=path, bank_dims=bank_dims)
+
+    def _n_expert(self) -> int:
+        return self.tier_plan_geometry(self.hparams)[0]
 
     def _top_k(self) -> list[int]:
         top_k = self.hparams.get("layer_top_k")
@@ -907,6 +991,10 @@ class Gemma4Moe28Model(Gemma4Model):
         hparams.setdefault("num_kv_shared_layers", 0)
 
         super().set_gguf_parameters()
+
+        if self._tier_plan is not None:
+            # file-global provenance only: the banks and .perm carry the per-layer data
+            self.gguf_writer.add_string(TIER_RECIPE_KEY, self._tier_plan.recipe)
 
         n_expert = self._n_expert()
         top_k = self._top_k()
@@ -958,9 +1046,7 @@ class Gemma4Moe28Model(Gemma4Model):
 
         m = self._EXPERT_RE.fullmatch(name)
         if m is not None:
-            item = self._stack_expert(data_torch, int(m.group(1)), int(m.group(2)), m.group(3))
-            if item is not None:
-                yield item
+            yield from self._stack_expert(data_torch, int(m.group(1)), int(m.group(2)), m.group(3))
             return
 
         if name.endswith(("mlp.router.router_bias", "mlp.router.bias")):
@@ -977,13 +1063,18 @@ class Gemma4Moe28Model(Gemma4Model):
 
         yield from super().modify_tensors(data_torch, name, bid)
 
-    def _stack_expert(self, data_torch: Tensor, il: int, e: int, proj: str) -> tuple[str, Tensor] | None:
+    def _stack_expert(self, data_torch: Tensor, il: int, e: int, proj: str) -> list[tuple[str, Tensor]]:
         """
         Collect one projection of one expert.
 
-        Returns the stacked bank on the expert that completes the layer, and None before
-        that. Each per-expert tensor keeps the checkpoint's [out, in] order, so stacking
-        gives [n_expert, out, in], which gguf-py writes as {in, out, n_expert}.
+        Returns the tier bank(s) on the expert that completes the projection, and an
+        empty list before that.  Each per-expert tensor keeps the checkpoint's
+        [out, in] order, so stacking in the plan's ``order`` gives
+        [n_expert, out, in], which gguf-py writes as {in, out, n_expert}.  The
+        tier-0 bank keeps the unsuffixed name; later tiers get ``_t1`` … ``_t7``.
+
+        Without ``--expert-tiers`` the whole bank is one unsuffixed tensor, exactly
+        as before the tier support existed.
         """
         n_expert = self._n_expert()
         if e >= n_expert:
@@ -995,11 +1086,92 @@ class Gemma4Moe28Model(Gemma4Model):
         parts[e] = data_torch
 
         if len(parts) < n_expert:
-            return None
+            return []
 
-        bank = torch.stack([parts[i] for i in range(n_expert)], dim=0)
+        base_name = self.format_tensor_name(self._PROJ_KEY[proj], il)
+        if self._tier_plan is None:
+            bank = torch.stack([parts[i] for i in range(n_expert)], dim=0)
+            self._bank_parts.pop((il, proj))
+            return [(base_name, bank)]
+
+        plan = self._tier_plan.projection(il, self._PROJ_PLAN[proj])
+        # slot i holds the plan's original expert order[i]; the router is untouched
+        ordered = torch.stack([parts[expert] for expert in plan.order], dim=0)
         self._bank_parts.pop((il, proj))
-        return self.format_tensor_name(self._PROJ_KEY[proj], il), bank
+
+        banks: list[tuple[str, Tensor]] = []
+        for tier in range(plan.n_tiers):
+            lo, hi = plan.tier_range(tier)
+            banks.append((self._tier_weight_name(base_name, tier), ordered[lo:hi]))
+        self._write_tier_tables(base_name, plan)
+        return banks
+
+    @staticmethod
+    def _tier_weight_name(name: str, tier: int) -> str:
+        if tier == 0:
+            return name
+        if not name.endswith(".weight"):
+            raise ValueError(f"tiered bank name {name!r} does not end in .weight")
+        return f"{name[:-len('.weight')]}_t{tier}.weight"
+
+    def _write_tier_tables(self, base_name: str, tier_plan) -> None:
+        """
+        Write the projection's router-id permutation and masked-mode tables.
+
+        The tables are indexed by router id (checkpoint order), not by bank slot:
+        ``perm[r]`` is the bank slot for router id ``r`` and ``map[r]`` is the
+        bank-local slot inside this tier, or 0 when another tier owns the expert.
+        """
+        stem = base_name.removesuffix(".weight")
+        perm = np.asarray(tier_plan.perm, dtype=np.int32).reshape(-1, 1)
+        self.gguf_writer.add_tensor(f"{stem}.perm", perm)
+        for tier in range(tier_plan.n_tiers):
+            suffix = "" if tier == 0 else f"_t{tier}"
+            maps, masks = tier_plan.masked_tables(tier)
+            self.gguf_writer.add_tensor(
+                f"{stem}{suffix}.map", np.asarray(maps, dtype=np.int32).reshape(-1, 1))
+            self.gguf_writer.add_tensor(
+                f"{stem}{suffix}.mask", np.asarray(masks, dtype=np.float32).reshape(-1, 1))
+
+    def _tier_weights_for(self, il: int, proj: str, tier: int) -> str:
+        return self._tier_weight_name(
+            self.format_tensor_name(self._PLAN_PROJ_KEY[proj], il), tier)
+
+    def write(self):
+        super().write()
+        if self._tier_plan is not None:
+            self._write_tier_artifacts()
+
+    def _write_tier_artifacts(self) -> None:
+        """
+        Emit the quantizer recipe and the external-report handshake next to the GGUF.
+
+        The recipe is one anchored rule per bank.  The report records the independent
+        per-projection order/perm/cuts/counts/types and the quantized byte estimate;
+        it is not quality evidence.
+        """
+        assert self._tier_plan is not None
+        assert self._tier_bank_dims is not None
+        parent = self.fname_out.parent
+
+        recipe_lines: list[str] = []
+        for il, proj, tier_plan in self._tier_plan.iter_projections():
+            for tier, quant in enumerate(tier_plan.palette):
+                name = self._tier_weights_for(il, proj, tier)
+                recipe_lines.append(f"{re.escape(name)}$={quant}")
+        recipe_path = parent / TENSOR_TYPES_FILENAME
+        recipe_path.write_text("\n".join(recipe_lines) + "\n", encoding="utf-8")
+
+        report = self._tier_plan.to_report(
+            bank_dims=self._tier_bank_dims,
+            tensor_name=lambda il, proj, tier: self._tier_weights_for(il, proj, tier),
+        )
+        report["source"] = str(self.expert_tiers)
+        report["tensor_types_file"] = TENSOR_TYPES_FILENAME
+        report_path = parent / TIER_REPORT_FILENAME
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+        logger.info("gemma4-moe28: wrote %s and %s", recipe_path, report_path)
 
 
 @ModelBase.register("Gemma4DSparkModel")

@@ -121,6 +121,11 @@ class ModelBase:
     mtp_only: bool = False
     no_mtp: bool = False
 
+    # External per-expert tier plan (--expert-tiers). Architectures that consume it
+    # opt in by setting supports_expert_tiers = True on their model class.
+    supports_expert_tiers: bool = False
+    expert_tiers: Path | None = None
+
     def __init__(self, dir_model: Path, ftype: gguf.LlamaFileType, fname_out: Path, *, is_big_endian: bool = False,
                  use_temp_file: bool = False, eager: bool = False,
                  metadata_override: Path | None = None, model_name: str | None = None,
@@ -131,7 +136,8 @@ class ModelBase:
                  target_model_dir: Path | None = None,
                  fuse_gate_up_exps: bool = False,
                  fp8_as_q8: bool = False,
-                 fuse_qkv: bool = False):
+                 fuse_qkv: bool = False,
+                 expert_tiers: Path | None = None):
         if type(self) is ModelBase or \
                 type(self) is TextModel or \
                 type(self) is MmprojModel:
@@ -152,6 +158,7 @@ class ModelBase:
         self.sentence_transformers_dense_modules = sentence_transformers_dense_modules
         self.target_model_dir = target_model_dir
         self.fuse_gate_up_exps = fuse_gate_up_exps
+        self.expert_tiers = expert_tiers
         self._gate_exp_buffer: dict[int, Tensor] = {}
         self._up_exp_buffer: dict[int, Tensor] = {}
         self.fuse_qkv = fuse_qkv

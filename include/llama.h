@@ -185,6 +185,13 @@ extern "C" {
         LLAMA_POOLING_TYPE_RANK = 4, // used by reranking models to attach the classification head to the graph
     };
 
+    enum llama_moe_tier_mode {
+        LLAMA_MOE_TIER_MODE_AUTO   = 0,
+        LLAMA_MOE_TIER_MODE_NATIVE = 1,
+        LLAMA_MOE_TIER_MODE_MASKED = 2,
+        LLAMA_MOE_TIER_MODE_REFUSE = 3,
+    };
+
     enum llama_attention_type {
         LLAMA_ATTENTION_TYPE_UNSPECIFIED = -1,
         LLAMA_ATTENTION_TYPE_CAUSAL      = 0,
@@ -538,6 +545,9 @@ extern "C" {
         enum ggml_type kv_tail_type;
         const struct llama_kv_tail_config * kv_tail_config; // borrowed only during context creation
         const struct llama_kv_tail_request * kv_tail_request; // model-independent; borrowed during context creation
+
+        // tiered MoE experts; AUTO refuses when the backend cannot run the range op
+        enum llama_moe_tier_mode moe_tier_mode;
     };
 
     struct llama_model_tensor_override {
@@ -568,6 +578,7 @@ extern "C" {
         const struct llama_model_tensor_override * tt_overrides;    // pointer to tensor overrides
         const int32_t * prune_layers;                               // pointer to layer indices to prune
         size_t max_buf_size;                                        // max bytes of tensor rows kept in memory at once, 0 = default (8 GiB)
+        bool fail_on_fallback;                                      // abort if any tensor requires a fallback type
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

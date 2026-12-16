@@ -444,6 +444,39 @@ llama_context::llama_context(
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
+    cparams.moe_tier_mode           = params.moe_tier_mode;
+
+    if (model.moe_tiered && model.moe_tier_validated) {
+        switch (params.moe_tier_mode) {
+            case LLAMA_MOE_TIER_MODE_AUTO:
+                if (!model.moe_tier_native) {
+                    throw std::runtime_error("tiered MoE experts cannot run natively on this backend; "
+                            "pass --moe-tier-mode masked or use a native backend");
+                }
+                cparams.moe_tier_mode = LLAMA_MOE_TIER_MODE_NATIVE;
+                break;
+            case LLAMA_MOE_TIER_MODE_NATIVE:
+                if (!model.moe_tier_native) {
+                    throw std::runtime_error("tiered MoE experts are not supported natively by this backend");
+                }
+                break;
+            case LLAMA_MOE_TIER_MODE_MASKED:
+                LLAMA_LOG_WARN("%s: tiered MoE experts use the masked fallback; this is slower than native\n", __func__);
+                for (const auto & layer : model.layers) {
+                    const llama_expert_bank * banks[] = {
+                        &layer.ffn_gate_exps_bank, &layer.ffn_up_exps_bank, &layer.ffn_down_exps_bank,
+                    };
+                    for (const auto * bank : banks) {
+                        if (bank->tiered() && !bank->masked_ready()) {
+                            throw std::runtime_error("tiered MoE experts lack the masked-mode .map/.mask tables");
+                        }
+                    }
+                }
+                break;
+            case LLAMA_MOE_TIER_MODE_REFUSE:
+                throw std::runtime_error("tiered MoE experts are refused by --moe-tier-mode refuse");
+        }
+    }
     cparams.warmup                  = false;
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)

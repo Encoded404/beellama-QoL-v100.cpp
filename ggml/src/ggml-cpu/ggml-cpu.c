@@ -1631,7 +1631,22 @@ static void ggml_compute_forward_mul_mat_id(
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
-    const int n_as  = ne02;       // n_expert
+    const int n_as  = ne02;       // number of local experts in this bank
+
+    const bool is_range = dst->op == GGML_OP_MUL_MAT_ID_RANGE;
+    int lo = 0;
+    int hi = 0;
+    int n_expert = n_as;
+    const struct ggml_tensor * perm = NULL;
+    if (is_range) {
+        lo = ggml_get_op_params_i32(dst, 0);
+        hi = ggml_get_op_params_i32(dst, 4);
+        n_expert = ggml_get_op_params_i32(dst, 8);
+        perm = dst->src[5];
+        GGML_ASSERT(0 <= lo && lo < hi && hi <= n_expert);
+        GGML_ASSERT(hi - lo == n_as);
+        GGML_ASSERT(perm == NULL || (perm->type == GGML_TYPE_I32 && ggml_nelements(perm) == n_expert));
+    }
 
     void * wdata_cur = params->wdata;
 
@@ -1700,10 +1715,32 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 >= 0 && i02 < n_as);
+                if (!is_range) {
+                    assert(i02 >= 0 && i02 < n_as);
+                    MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
+                    matrix_row_counts[i02] += 1;
+                    continue;
+                }
 
-                MMID_MATRIX_ROW(i02, matrix_row_counts[i02]) = (struct mmid_row_mapping) {id, iid1};
-                matrix_row_counts[i02] += 1;
+                if (i02 < 0 || i02 >= n_expert) {
+                    // A bad raw id has no owning expert. Write zeros to this pair in
+                    // every bank; the write is idempotent and no valid bank writes it.
+                    float * dst_col = (float *) ((char *) dst->data + id*nb1 + iid1*nb2);
+                    memset(dst_col, 0, ne0*sizeof(float));
+                    continue;
+                }
+
+                const int32_t slot = perm ? ((const int32_t *) perm->data)[i02] : i02;
+                if (slot < lo || slot >= hi) {
+                    continue; // another bank owns this slot
+                }
+                const int32_t local = slot - lo;
+                if (local < 0 || local >= n_as) {
+                    assert(false && "mapped slot outside bank");
+                    continue;
+                }
+                MMID_MATRIX_ROW(local, matrix_row_counts[local]) = (struct mmid_row_mapping) {id, iid1};
+                matrix_row_counts[local] += 1;
             }
         }
     }
@@ -1723,8 +1760,9 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        // tiled takes over if profitable for this expert (see tiled.h).
+        // The range path is not wired into the tiled kernel yet.
+        if (!is_range && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
@@ -1919,6 +1957,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_mul_mat(params, tensor);
             } break;
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_RANGE:
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
             } break;
@@ -2435,6 +2474,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CONCAT:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_RANGE:
         case GGML_OP_OUT_PROD:
             {
                 n_tasks = n_threads;
@@ -2967,6 +3007,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_tiled_wdata_size(n_tasks, node);
                     } break;
                 case GGML_OP_MUL_MAT_ID:
+                case GGML_OP_MUL_MAT_ID_RANGE:
                     {
                         cur = 0;
                         const struct ggml_tensor * src0 = node->src[0];

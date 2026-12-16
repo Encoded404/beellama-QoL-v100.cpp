@@ -1,0 +1,16 @@
+{
+  "format": "beellama.expert-tiers.v4",
+  "n_expert": 6,
+  "layers": {
+    "0": {
+      "gate": {"order": [0, 1, 2, 3, 4, 5], "cuts": [0, 6]},
+      "up": {"order": [0, 1, 2, 3, 4, 5], "cuts": [0, 6]},
+      "down": {"order": [0, 1, 2, 3, 4, 5], "cuts": [0, 6]}
+    }
+  },
+  "palette": {
+    "gate": ["q4_K"],
+    "up": ["q4_K"],
+    "down": ["q4_K"]
+  }
+}

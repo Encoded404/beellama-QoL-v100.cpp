@@ -1086,6 +1086,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "MUL_MAT",
     "MUL_MAT_ID",
+    "MUL_MAT_ID_RANGE",
     "OUT_PROD",
 
     "SCALE",
@@ -1170,7 +1171,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "MARS_STATS",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1206,6 +1207,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "X*Y",
     "X[i]*Y",
+    "X[i]*Y[range]",
     "X*Y",
 
     "x*v",
@@ -1290,7 +1292,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "mars_stats(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3389,6 +3391,8 @@ bool ggml_prec_set_acc(
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
+                // note: MUL_MAT_ID_RANGE stores lo at op_params[0]; acc precision
+                // is not supported there rather than corrupting the range
                 const int32_t prec_i32 = (int32_t) prec;
                 ggml_set_op_params_i32(a, 0, prec_i32);
             }
@@ -3415,6 +3419,7 @@ bool ggml_prec_set_src(
     switch (a->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_MUL_MAT_ID_RANGE:
             {
                 if (idx != 1) {
                     return false;
@@ -3516,6 +3521,84 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[2] = ids;
 
     return result;
+}
+
+static struct ggml_tensor * ggml_mul_mat_id_range_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm,
+        struct ggml_tensor  * dst,
+        struct ggml_tensor  * dep,
+        int                   n_expert,
+        int                   lo,
+        int                   hi) {
+    GGML_ASSERT(!ggml_is_transposed(as));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(as->ne[3] == 1);
+    GGML_ASSERT(b->ne[3] == 1);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == b->ne[2]);
+    GGML_ASSERT(as->ne[0] == b->ne[0]);
+    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0);
+    GGML_ASSERT(n_expert > 0);
+    GGML_ASSERT(0 <= lo && lo < hi && hi <= n_expert);
+    GGML_ASSERT(as->ne[2] == hi - lo);
+    GGML_ASSERT(perm == NULL || (perm->type == GGML_TYPE_I32 && ggml_nelements(perm) == n_expert));
+
+    const int64_t ne[4] = { as->ne[1], ids->ne[0], b->ne[2], 1 };
+
+    struct ggml_tensor * result = dst
+        ? ggml_view_4d(ctx, dst, ne[0], ne[1], ne[2], ne[3], dst->nb[1], dst->nb[2], dst->nb[3], 0)
+        : ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    if (dst) {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32);
+        GGML_ASSERT(dst->ne[0] == ne[0] && dst->ne[1] == ne[1] && dst->ne[2] == ne[2] && dst->ne[3] == 1);
+        result->view_src = dst;
+    }
+
+    result->op     = GGML_OP_MUL_MAT_ID_RANGE;
+    result->src[0] = as;
+    result->src[1] = b;
+    result->src[2] = ids;
+    result->src[3] = dst;
+    result->src[4] = dep;
+    result->src[5] = perm;
+
+    ggml_set_op_params_i32(result, 0, lo);
+    ggml_set_op_params_i32(result, 4, hi);
+    ggml_set_op_params_i32(result, 8, n_expert);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_range(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm,
+        int                   n_expert,
+        int                   lo,
+        int                   hi) {
+    return ggml_mul_mat_id_range_impl(ctx, as, b, ids, perm, NULL, NULL, n_expert, lo, hi);
+}
+
+struct ggml_tensor * ggml_mul_mat_id_range_acc(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * as,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm,
+        struct ggml_tensor  * dst,
+        int                   n_expert,
+        int                   lo,
+        int                   hi,
+        struct ggml_tensor  * dep) {
+    GGML_ASSERT(dst != NULL);
+    return ggml_mul_mat_id_range_impl(ctx, as, b, ids, perm, dst, dep, n_expert, lo, hi);
 }
 
 // ggml_out_prod

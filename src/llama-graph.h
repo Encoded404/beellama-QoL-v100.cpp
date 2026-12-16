@@ -18,6 +18,7 @@
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
+struct llama_expert_bank;
 
 // Maps a folded model weight to the activation-side transform applied
 // immediately before the matmul: optional sign flip, then the normalized
@@ -1278,6 +1279,13 @@ struct llm_graph_context {
               ggml_tensor * ids,
               ggml_tensor * w_s = nullptr) const;
 
+    // tiered bank: one range node per tier writing the same destination
+    ggml_tensor * build_lora_mm_id_tiered(
+              const llama_expert_bank & bank,
+              ggml_tensor * cur,
+              ggml_tensor * ids,
+              ggml_tensor * w_s = nullptr) const;
+
     ggml_tensor * build_norm(
              ggml_tensor * cur,
              ggml_tensor * mw,
@@ -1345,7 +1353,10 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             const llama_expert_bank * up_bank = nullptr,
+             const llama_expert_bank * gate_bank = nullptr,
+             const llama_expert_bank * down_bank = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1371,7 +1382,10 @@ struct llm_graph_context {
              ggml_tensor * up_exps_s = nullptr,
              ggml_tensor * gate_exps_s = nullptr,
              ggml_tensor * down_exps_s = nullptr,
-             ggml_tensor * selected_experts_in = nullptr) const;
+             ggml_tensor * selected_experts_in = nullptr,
+             const llama_expert_bank * up_bank = nullptr,
+             const llama_expert_bank * gate_bank = nullptr,
+             const llama_expert_bank * down_bank = nullptr) const;
 
     //
     // inputs

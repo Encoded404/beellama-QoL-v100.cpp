@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Add per-expert MoE expert tiers for `gemma4-moe28`: a range form of
+  `mul_mat_id` with per-projection router-id permutations, native CPU/CUDA
+  paths (MMVQ for decode, MMQ for larger batches, compact MMF; gate/up+GLU
+  fused only when the two banks share a permutation), a masked fallback,
+  tier-plan schema v3 validation, converter support, `--moe-tier-mode`,
+  `--fail-on-fallback`, a read-back verifier, tiered parity tests, and a
+  benchmark-record script. The tier assignment and quality sweeps remain
+  external.
+
+
 ## Fork-specific changes (QoL branch)
 
 Fork-scoped entries on top of the BeeLlama base. Each item is tagged with its

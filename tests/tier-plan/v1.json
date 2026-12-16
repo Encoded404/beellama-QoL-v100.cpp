@@ -1,0 +1,6 @@
+{
+  "format": "beellama.expert-tiers.v1",
+  "n_expert": 6,
+  "tiers": [[0, 1, 2], [3, 4, 5]],
+  "palette": ["q4_K", "iq2_s"]
+}
