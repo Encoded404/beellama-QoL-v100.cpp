@@ -1912,4 +1912,13 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mmid_range * range = nullptr);
 
+// Run MMQ for one expert bank using a shared compact activation buffer, ids_dst and
+// expert_bounds. expert_bounds is the bank's subarray (length bank_n_experts+1) with
+// absolute compact-row indices into y_q8 and ids_dst. n_tokens is the number of source
+// tokens and n_expert_used the router top-k; the compact row count is their product.
+void ggml_cuda_mul_mat_q_bank(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const void * y_q8, const int32_t * ids_dst, const int32_t * expert_bounds,
+        ggml_tensor * dst, int64_t n_tokens, int64_t n_expert_used, int64_t ne10_padded, cudaStream_t stream);
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);

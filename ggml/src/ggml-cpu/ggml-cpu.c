@@ -1760,9 +1760,10 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        // tiled takes over if profitable for this expert (see tiled.h).
-        // The range path is not wired into the tiled kernel yet.
-        if (!is_range && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        // tiled takes over if profitable for this expert (see tiled.h). It handles
+        // the routed row list and the destination strides, so it also covers the
+        // range/banked paths (including the strided halves of fused gate/up).
+        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
@@ -1818,6 +1819,82 @@ static void ggml_compute_forward_mul_mat_id(
 
             current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
         }
+    }
+}
+
+// Heterogeneous banked MUL_MAT_ID: run the existing per-bank range implementation
+// for each bank. The temporary tensor is stack-only; each bank owns a disjoint slot
+// range [lo, hi) of the global expert space, so the write-once destination layout and
+// the invalid-id zeroing are identical to the range op.
+static void ggml_compute_forward_mul_mat_id_banks(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const int n_banks = ggml_get_op_params_i32(dst, 0);
+    const int n_expert = ggml_get_op_params_i32(dst, 4);
+    GGML_ASSERT(n_banks > 0 && n_banks <= 8);
+
+    struct ggml_tensor * x   = dst->src[n_banks];
+    struct ggml_tensor * ids = dst->src[n_banks + 1];
+    struct ggml_tensor * perm = dst->src[n_banks + 2];
+    GGML_ASSERT(x != NULL && ids != NULL);
+
+    int lo = 0;
+    for (int b = 0; b < n_banks; ++b) {
+        struct ggml_tensor * bank = dst->src[b];
+        GGML_ASSERT(bank != NULL);
+        const int hi = lo + (int) bank->ne[2];
+
+        struct ggml_tensor tmp = *dst;
+        tmp.op     = GGML_OP_MUL_MAT_ID_RANGE;
+        tmp.src[0] = bank;
+        tmp.src[1] = x;
+        tmp.src[2] = ids;
+        tmp.src[3] = NULL;
+        tmp.src[4] = NULL;
+        tmp.src[5] = perm;
+        ggml_set_op_params_i32(&tmp, 0, lo);
+        ggml_set_op_params_i32(&tmp, 4, hi);
+        ggml_set_op_params_i32(&tmp, 8, n_expert);
+
+        ggml_compute_forward_mul_mat_id(params, &tmp);
+        // The range core has no trailing barrier; sync before the next bank
+        // reuses params->wdata (matrix_rows / atomic_current_chunk).
+        ggml_barrier(params->threadpool);
+        lo = hi;
+    }
+}
+
+// Fused gate/up bank op on CPU: run the banked implementation twice, once for each
+// half of the [2*ff, k, T] destination. The halves are strided views of the same
+// tensor, so the downstream gate/up views see the usual layout.
+static void ggml_compute_forward_mul_mat_id_banks_gate_up(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const int n_gate = ggml_get_op_params_i32(dst, 0);
+    const int n_up   = ggml_get_op_params_i32(dst, 4);
+    const int n_expert = ggml_get_op_params_i32(dst, 8);
+    struct ggml_tensor * x   = dst->src[8];
+    struct ggml_tensor * ids = dst->src[9];
+
+    const int64_t n_ff = dst->ne[0] / 2;
+    for (int proj = 0; proj < 2; ++proj) {
+        const int n_banks = proj == 0 ? n_gate : n_up;
+        const int base    = proj == 0 ? 0 : 4;
+        struct ggml_tensor tmp = *dst;
+        tmp.op   = GGML_OP_MUL_MAT_ID_BANKS;
+        tmp.data = (char *) dst->data + proj * n_ff * sizeof(float);
+        tmp.ne[0] = n_ff;
+        for (int b = 0; b < n_banks; ++b) {
+            tmp.src[b] = dst->src[base + b];
+        }
+        tmp.src[n_banks]     = x;
+        tmp.src[n_banks + 1] = ids;
+        tmp.src[n_banks + 2] = dst->src[proj == 0 ? 10 : 11];
+        ggml_set_op_params_i32(&tmp, 0, n_banks);
+        ggml_set_op_params_i32(&tmp, 4, n_expert);
+
+        ggml_compute_forward_mul_mat_id_banks(params, &tmp);
+        ggml_barrier(params->threadpool);
     }
 }
 
@@ -1960,6 +2037,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_MUL_MAT_ID_RANGE:
             {
                 ggml_compute_forward_mul_mat_id(params, tensor);
+            } break;
+        case GGML_OP_MUL_MAT_ID_BANKS:
+            {
+                ggml_compute_forward_mul_mat_id_banks(params, tensor);
+            } break;
+        case GGML_OP_MUL_MAT_ID_BANKS_GATE_UP:
+            {
+                ggml_compute_forward_mul_mat_id_banks_gate_up(params, tensor);
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -2475,6 +2560,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_MUL_MAT_ID_RANGE:
+        case GGML_OP_MUL_MAT_ID_BANKS:
+        case GGML_OP_MUL_MAT_ID_BANKS_GATE_UP:
         case GGML_OP_OUT_PROD:
             {
                 n_tasks = n_threads;
@@ -3028,6 +3115,56 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                    } break;
+                case GGML_OP_MUL_MAT_ID_BANKS:
+                    {
+                        // one temporary range call per bank; wsize must fit the largest bank
+                        cur = 0;
+                        const int n_banks = ggml_get_op_params_i32(node, 0);
+                        const struct ggml_tensor * src1 = node->src[n_banks];
+                        const struct ggml_tensor * ids  = node->src[n_banks + 1];
+                        for (int b = 0; b < n_banks; ++b) {
+                            const struct ggml_tensor * src0 = node->src[b];
+                            const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+                            const int n_as = src0->ne[2];
+                            size_t bank_cur = 0;
+                            if (src1->type != vec_dot_type) {
+                                bank_cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
+                            }
+                            bank_cur += n_as * sizeof(int64_t) + sizeof(int64_t);
+                            bank_cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                            bank_cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                            bank_cur = GGML_PAD(bank_cur, 64);
+                            bank_cur += ggml_tiled_wdata_size_src(n_tasks, src0, src1);
+                            if (bank_cur > cur) cur = bank_cur;
+                        }
+                    } break;
+                case GGML_OP_MUL_MAT_ID_BANKS_GATE_UP:
+                    {
+                        cur = 0;
+                        const int n_gate = ggml_get_op_params_i32(node, 0);
+                        const int n_up   = ggml_get_op_params_i32(node, 4);
+                        const struct ggml_tensor * src1 = node->src[8];
+                        const struct ggml_tensor * ids  = node->src[9];
+                        for (int proj = 0; proj < 2; ++proj) {
+                            const int n_banks = proj == 0 ? n_gate : n_up;
+                            const int base    = proj == 0 ? 0 : 4;
+                            for (int b = 0; b < n_banks; ++b) {
+                                const struct ggml_tensor * src0 = node->src[base + b];
+                                const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+                                const int n_as = src0->ne[2];
+                                size_t bank_cur = 0;
+                                if (src1->type != vec_dot_type) {
+                                    bank_cur += ggml_row_size(vec_dot_type, ggml_nelements(src1)) + sizeof(int64_t);
+                                }
+                                bank_cur += n_as * sizeof(int64_t) + sizeof(int64_t);
+                                bank_cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                                bank_cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
+                                bank_cur = GGML_PAD(bank_cur, 64);
+                                bank_cur += ggml_tiled_wdata_size_src(n_tasks, src0, src1);
+                                if (bank_cur > cur) cur = bank_cur;
+                            }
+                        }
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

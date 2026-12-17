@@ -111,6 +111,113 @@ class ValidPlanTests(unittest.TestCase):
                 projection = plan.projection(il, proj)
                 self.assertEqual(sum(projection.counts), N_EXPERT)
 
+    def test_v4_per_expert_types_group_into_banks(self) -> None:
+        types = ["q4_K", "iq2_s", "q4_K", "iq3_xxs", "q4_K", "iq2_s"]
+        layers = {}
+        for il in range(N_LAYERS):
+            layers[str(il)] = {
+                proj: {"types": list(types)} for proj in tiers.PROJECTIONS
+            }
+        data = {"format": tiers.FORMAT_V4, "n_expert": N_EXPERT, "layers": layers}
+        plan = tiers.parse_tier_plan(
+            data, expected_n_expert=N_EXPERT, expected_layer_count=N_LAYERS, bank_dims=BANK_DIMS)
+        self.assertEqual(plan.source_format, tiers.FORMAT_V4)
+        self.assertEqual(plan.major, 4)
+        self.assertTrue(plan.recipe.startswith("v4:"))
+        gate = plan.projection(0, "gate")
+        # banks are first-occurrence type order: q4_k, iq2_s, iq3_xxs
+        self.assertEqual(list(gate.palette), ["q4_k", "iq2_s", "iq3_xxs"])
+        self.assertEqual(list(gate.cuts), [0, 3, 5, 6])
+        self.assertEqual(list(gate.counts), [3, 2, 1])
+        self.assertEqual(list(gate.order), [0, 2, 4, 1, 5, 3])
+        self.assertEqual(list(gate.types_by_router()), [t.lower() for t in types])
+        report = plan.to_report()
+        self.assertEqual(report["layers"]["0"]["gate"]["types"], [t.lower() for t in types])
+
+    def test_v4_order_controls_order_within_each_bank(self) -> None:
+        types = ["q4_K", "iq2_s", "q4_K", "iq3_xxs", "q4_K", "iq2_s"]
+        order = [4, 0, 2, 5, 1, 3]
+        layers = {
+            "0": {proj: {"types": list(types), "order": order} for proj in tiers.PROJECTIONS},
+        }
+        data = {"format": tiers.FORMAT_V4, "n_expert": N_EXPERT, "layers": layers}
+        plan = tiers.parse_tier_plan(data, expected_n_expert=N_EXPERT, expected_layer_count=1)
+        gate = plan.projection(0, "gate")
+        self.assertEqual(list(gate.order), [4, 0, 2, 5, 1, 3])
+        self.assertEqual(list(gate.palette), ["q4_k", "iq2_s", "iq3_xxs"])
+
+    def test_v4_requires_types(self) -> None:
+        data = {
+            "format": tiers.FORMAT_V4,
+            "n_expert": N_EXPERT,
+            "layers": {"0": {proj: {} for proj in tiers.PROJECTIONS}},
+        }
+        with self.assertRaises(tiers.TierPlanError) as raised:
+            tiers.parse_tier_plan(data, expected_n_expert=N_EXPERT, expected_layer_count=1)
+        self.assertIn("missing required v4 field 'types'", str(raised.exception))
+
+    def test_v4_error_paths_and_palette_warning(self) -> None:
+        base_layers = lambda types, **extra: {
+            "0": {proj: {"types": list(types), **extra} for proj in tiers.PROJECTIONS},
+        }
+        good = ["q4_K"] * N_EXPERT
+
+        bad_len = base_layers(good[: N_EXPERT - 1])
+        with self.assertRaises(tiers.TierPlanError) as raised:
+            tiers.parse_tier_plan({"format": tiers.FORMAT_V4, "n_expert": N_EXPERT, "layers": bad_len},
+                                  expected_n_expert=N_EXPERT, expected_layer_count=1)
+        self.assertIn("expected 6", str(raised.exception))
+
+        bad_type = base_layers(good)
+        bad_type["0"]["gate"]["types"][2] = "bogus"
+        with self.assertRaises(tiers.TierPlanError) as raised:
+            tiers.parse_tier_plan({"format": tiers.FORMAT_V4, "n_expert": N_EXPERT, "layers": bad_type},
+                                  expected_n_expert=N_EXPERT, expected_layer_count=1)
+        self.assertIn("layer 0 gate", str(raised.exception))
+        self.assertIn("unknown quantization type", str(raised.exception))
+
+        bad_order = base_layers(good, order=[0, 1, 2, 3, 4, 4])
+        with self.assertRaises(tiers.TierPlanError) as raised:
+            tiers.parse_tier_plan({"format": tiers.FORMAT_V4, "n_expert": N_EXPERT, "layers": bad_order},
+                                  expected_n_expert=N_EXPERT, expected_layer_count=1)
+        self.assertIn("bijection", str(raised.exception))
+
+        many = ["q4_K", "q4_0", "q4_1", "q5_0", "q5_1", "q6_K", "q8_0", "iq2_s", "iq3_xxs"]
+        data = {"format": tiers.FORMAT_V4, "n_expert": len(many),
+                "layers": {"0": {proj: {"types": list(many)} for proj in tiers.PROJECTIONS}}}
+        with self.assertRaises(tiers.TierPlanError) as raised:
+            tiers.parse_tier_plan(data, expected_n_expert=len(many), expected_layer_count=1)
+        self.assertIn("maximum of 8", str(raised.exception))
+
+        data = {"format": tiers.FORMAT_V4, "n_expert": N_EXPERT,
+                "layers": base_layers(good), "palette": {"gate": ["bogus"], "extra": 1}}
+        plan = tiers.parse_tier_plan(data, expected_n_expert=N_EXPERT, expected_layer_count=1)
+        self.assertTrue(any("palette" in w and "ignored" in w for w in plan.warnings))
+
+    def test_v4_normalized_layout_matches_equivalent_v3(self) -> None:
+        types = ["q4_K", "iq2_s", "q4_K", "iq3_xxs", "q4_K", "iq2_s"]
+        order = [1, 5, 3, 0, 4, 2]  # interleaved: bank order must stay first-occurrence
+        v4 = {
+            "format": tiers.FORMAT_V4,
+            "n_expert": N_EXPERT,
+            "layers": {"0": {proj: {"types": list(types), "order": order} for proj in tiers.PROJECTIONS}},
+        }
+        p4 = tiers.parse_tier_plan(v4, expected_n_expert=N_EXPERT, expected_layer_count=1)
+        v3 = {"format": tiers.FORMAT_V3, "n_expert": N_EXPERT, "layers": {"0": {}}}
+        for proj in tiers.PROJECTIONS:
+            tp = p4.projection(0, proj)
+            v3["layers"]["0"][proj] = {"order": list(tp.order), "cuts": list(tp.cuts)}
+        v3["palette"] = {proj: list(p4.projection(0, proj).palette) for proj in tiers.PROJECTIONS}
+        p3 = tiers.parse_tier_plan(v3, expected_n_expert=N_EXPERT, expected_layer_count=1)
+        for proj in tiers.PROJECTIONS:
+            a, b = p4.projection(0, proj), p3.projection(0, proj)
+            self.assertEqual(list(a.order), list(b.order))
+            self.assertEqual(list(a.cuts), list(b.cuts))
+            self.assertEqual(list(a.palette), list(b.palette))
+        self.assertNotEqual(p4.recipe, p3.recipe)
+        self.assertTrue(p4.recipe.startswith("v4:"))
+        self.assertTrue(p3.recipe.startswith("v3:"))
+
     def test_banks_are_independently_ordered(self) -> None:
         plan = load_fixture("valid-v3.json")
         gate = plan.projection(0, "gate").perm

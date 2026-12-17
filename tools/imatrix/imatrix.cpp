@@ -557,22 +557,58 @@ static int32_t rows_to_chunks(int64_t n_rows, int32_t chunk_size) {
     return (int32_t) ((n_rows + chunk_size / 2) / chunk_size);
 }
 
+// Dense all-experts gate/up uses a flattened 2D view of a bank tensor as the
+// weight of a regular MUL_MAT (activation broadcast over tokens). Recognize that
+// view so the dense path still records per-expert activation statistics.
+static const struct ggml_tensor * imatrix_flat_bank_weight(const struct ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_MUL_MAT) {
+        return nullptr;
+    }
+    const struct ggml_tensor * src0 = t->src[0];
+    const struct ggml_tensor * src1 = t->src[1];
+    if (!src0 || !src1 || src0->op != GGML_OP_VIEW || src0->view_src == nullptr ||
+            src1->type != GGML_TYPE_F32 || src1->ne[1] != 1 || src1->ne[2] < 16) {
+        return nullptr;
+    }
+    const struct ggml_tensor * bank = src0->view_src;
+    if (bank->ne[2] <= 1 || bank->ne[3] != 1 || bank->ne[0] != src0->ne[0] ||
+            src1->ne[0] != src0->ne[0] ||
+            src0->ne[1] != bank->ne[1]*bank->ne[2]) {
+        return nullptr;
+    }
+    return bank;
+}
+
 bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data) {
     GGML_UNUSED(user_data);
 
     const struct ggml_tensor * src0 = t->src[0];
-    const struct ggml_tensor * src1 = t->src[1];
-    std::string wname = filter_tensor_name(src0->name);
+    if (src0 == nullptr) {
+        return false;
+    }
+    const bool is_gate_up_top  = t->op == GGML_OP_MUL_MAT_ID_BANKS_GATE_UP;
+    const bool is_banked_top   = t->op == GGML_OP_MUL_MAT_ID_BANKS;
+    const int n_banks_top = is_banked_top ? ((const int32_t *) t->op_params)[0] : 0;
+    const struct ggml_tensor * src1 = is_gate_up_top ? t->src[8]
+        : is_banked_top ? t->src[n_banks_top] : t->src[1];
+    const struct ggml_tensor * flat_bank_top = imatrix_flat_bank_weight(t);
+    std::string wname = filter_tensor_name(flat_bank_top ? flat_bank_top->name : src0->name);
 
     const int32_t chunk_size = m_params.n_ctx / m_params.n_parallel;
 
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
     // if we return true, a follow-up call will be made with ask=false in which we can do the actual collection
     if (ask) {
-        if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE) { return true; } // collect all indirect matrix multiplications
+        if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE || t->op == GGML_OP_MUL_MAT_ID_BANKS || t->op == GGML_OP_MUL_MAT_ID_BANKS_GATE_UP) { return true; } // collect all indirect matrix multiplications
         if (t->op != GGML_OP_MUL_MAT) { return false; }
+        if (src1->type != GGML_TYPE_F32) { return false; }
+        const struct ggml_tensor * flat_bank = imatrix_flat_bank_weight(t);
+        if (flat_bank) {
+            wname = filter_tensor_name(flat_bank->name);
+            return wname.substr(0, 4) == "blk.";
+        }
         // why are small batches ignored (<16 tokens)?
-        if (src1->ne[1] < 16 || src1->type != GGML_TYPE_F32) { return false; }
+        if (src1->ne[1] < 16) { return false; }
         const bool is_output = wname == "output.weight" || wname == "token_embd.weight" || wname == "nextn.post_projection.weight";
         const bool is_nextn  = wname == "nextn.pre_projection.weight";
         if (!(wname.substr(0, 4) == "blk." || (m_params.process_output && is_output) || (m_params.load_mtp && is_nextn))) { return false; }
@@ -596,27 +632,80 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
-    if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE) {
-        const bool is_range = t->op == GGML_OP_MUL_MAT_ID_RANGE;
-        int lo = 0;
-        int hi = 0;
-        int n_expert = 0;
-        std::vector<int32_t> perm;
-        if (is_range) {
-            // lo/hi/n_expert are stored at int32 indices 0/4/8, not packed
-            const int32_t * p = (const int32_t *) t->op_params;
-            lo       = p[0];
-            hi       = p[4];
-            n_expert = p[8];
-            if (t->src[5]) {
-                perm.resize(n_expert);
-                ggml_backend_tensor_get(t->src[5], perm.data(), 0, perm.size()*sizeof(int32_t));
+    const struct ggml_tensor * flat_bank = imatrix_flat_bank_weight(t);
+    if (flat_bank) {
+        const int64_t n_as = flat_bank->ne[2];
+        const int64_t n_tokens = src1->ne[2];
+        const std::string wname_b = filter_tensor_name(flat_bank->name);
+        auto & e = m_stats[wname_b];
+
+        if (e.counts.size() == 1 && n_as > 1) {
+            e.counts.resize(n_as, e.counts[0]);
+        }
+        if (e.values.empty()) {
+            e.activations.resize(src1->ne[0]*n_as, 0);
+            e.values.resize(src1->ne[0]*n_as, 0);
+            e.counts.resize(n_as, 0);
+        } else if (e.values.size() != (size_t)src1->ne[0]*n_as) {
+            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname_b.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
+            exit(1);
+        } else if (e.counts.size() != (size_t)n_as) {
+            LOG_ERR("%s: inconsistent expert count for %s (%d vs %d)\n", __func__, wname_b.c_str(), (int)e.counts.size(), (int)n_as);
+            exit(1);
+        }
+        LOG_DBGV(2, "%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_chunk, wname_b.c_str(),
+            ggml_op_name(t->op), (int)src1->ne[0], (int)n_tokens, (int)src1->type);
+
+        const int64_t ne0 = src1->ne[0];
+        const bool has_act = !e.activations.empty();
+        for (int64_t row = 0; row < n_tokens; ++row) {
+            const float * x = (const float *) (data + row * src1->nb[2]);
+            for (int64_t ex = 0; ex < n_as; ++ex) {
+                e.counts[ex]++;
+                float * acc = e.values.data() + ex * ne0;
+                float * act = has_act ? e.activations.data() + ex * ne0 : nullptr;
+                for (int64_t j = 0; j < ne0; ++j) { acc[j] += x[j] * x[j]; }
+                if (act) {
+                    for (int64_t j = 0; j < ne0; ++j) { act[j] += x[j]; }
+                }
             }
         }
+        for (int64_t ex = 0; ex < n_as; ++ex) {
+            if (!all_finite(e.values.data() + ex * ne0, ne0)) {
+                LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname_b.c_str());
+                exit(1);
+            }
+        }
+        for (int64_t ex = 0; ex < n_as; ++ex) {
+            const int32_t n_chunk = rows_to_chunks(e.counts[ex], chunk_size);
+            if (n_chunk > m_last_chunk) {
+                const int32_t chunk_step = n_chunk - m_last_chunk;
+                m_last_chunk = n_chunk;
+                if ((m_last_chunk % m_params.n_out_freq) / chunk_step == 0) {
+                    save_imatrix();
+                }
+                if (m_params.n_save_freq > 0 && (m_last_chunk % m_params.n_save_freq) / chunk_step == 0) {
+                    save_imatrix(m_last_chunk);
+                }
+            }
+        }
+    } else if (t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_MUL_MAT_ID_RANGE ||
+            t->op == GGML_OP_MUL_MAT_ID_BANKS || t->op == GGML_OP_MUL_MAT_ID_BANKS_GATE_UP) {
+        const bool is_range   = t->op == GGML_OP_MUL_MAT_ID_RANGE;
+        const bool is_gate_up = t->op == GGML_OP_MUL_MAT_ID_BANKS_GATE_UP;
+        const bool is_banked  = t->op == GGML_OP_MUL_MAT_ID_BANKS || is_gate_up;
+        const int32_t * op_p  = (const int32_t *) t->op_params;
+        const int n_expert    = is_gate_up ? op_p[8]
+                                           : (is_banked ? op_p[4]
+                                                        : (is_range ? op_p[8] : (int) src0->ne[2]));
+        const ggml_tensor * ids = is_gate_up ? t->src[9]
+                                            : (is_banked ? t->src[op_p[0] + 1] : t->src[2]);
+        const bool use_mapping = is_range || is_banked;
+        const int range_lo = is_range ? op_p[0] : 0;
+        const int range_hi = is_range ? op_p[4] : 0;
+
         //   ids  -> [n_experts_used, n_tokens]
         //   src1 -> [cols, n_expert_used, n_tokens]
-        const ggml_tensor * ids = t->src[2];
-        const int64_t n_as = src0->ne[2];
         const int64_t n_ids = ids->ne[0];
 
         // the top-k selected expert ids are stored in the ids tensor
@@ -634,7 +723,32 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         m_ids.resize(ggml_nbytes(ids));
         ggml_backend_tensor_get(ids, m_ids.data(), 0, ggml_nbytes(ids));
 
-        auto & e = m_stats[wname];
+        // Gate/up fused bank ops have two bank groups and two perms; ordinary
+        // banked/range ops are the one-projection special case.
+        const int n_proj = is_gate_up ? 2 : 1;
+        for (int proj = 0; proj < n_proj; ++proj) {
+            const int n_banks_p = is_gate_up ? op_p[proj == 0 ? 0 : 4]
+                                             : (is_banked ? op_p[0] : 1);
+            const int base      = is_gate_up ? (proj == 0 ? 0 : 4) : 0;
+            const ggml_tensor * perm_tensor_p = is_gate_up ? t->src[proj == 0 ? 10 : 11]
+                                                           : (is_range ? t->src[5]
+                                                                       : (is_banked ? t->src[op_p[0] + 2] : nullptr));
+            std::vector<int32_t> perm;
+            if (use_mapping && perm_tensor_p) {
+                perm.resize(n_expert);
+                ggml_backend_tensor_get(perm_tensor_p, perm.data(), 0, perm.size()*sizeof(int32_t));
+            }
+            int bank_lo = 0;
+            for (int bank = 0; bank < n_banks_p; ++bank) {
+                const ggml_tensor * src0_b = is_banked ? t->src[base + bank] : src0;
+                const int64_t n_as = src0_b->ne[2];
+                const int lo = is_banked ? bank_lo : range_lo;
+                const int hi = is_banked ? bank_lo + (int) n_as : range_hi;
+                if (is_banked) {
+                    bank_lo = hi;
+                }
+                const std::string wname_b = filter_tensor_name(src0_b->name);
+        auto & e = m_stats[wname_b];
 
         if (e.counts.size() == 1 && n_as > 1) {
             // broadcast, when loading an old imatrix
@@ -646,14 +760,14 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             e.counts.resize(n_as, 0);
         }
         else if (e.values.size() != (size_t)src1->ne[0]*n_as) {
-            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
+            LOG_ERR("%s: inconsistent size for %s (%d vs %d)\n", __func__, wname_b.c_str(), (int)e.values.size(), (int)(src1->ne[0]*n_as));
             exit(1); //GGML_ABORT("fatal error");
         }
         else if (e.counts.size() != (size_t)n_as) {
-            LOG_ERR("%s: inconsistent expert count for %s (%d vs %d)\n", __func__, wname.c_str(), (int)e.counts.size(), (int)n_as);
+            LOG_ERR("%s: inconsistent expert count for %s (%d vs %d)\n", __func__, wname_b.c_str(), (int)e.counts.size(), (int)n_as);
             exit(1); //GGML_ABORT("fatal error");
         }
-        LOG_DBGV(2, "%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_chunk, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[2], (int)src1->type);
+        LOG_DBGV(2, "%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_chunk, wname_b.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[2], (int)src1->type);
 
         const int64_t ne0 = src1->ne[0];
         const int64_t n_tokens = src1->ne[2];
@@ -665,7 +779,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             for (int64_t row = 0; row < n_tokens; ++row) {
                 const int32_t raw = *(const int32_t *) (m_ids.data() + row * ids->nb[1] + idx * ids->nb[0]);
                 int32_t ex = raw;
-                if (is_range) {
+                if (use_mapping) {
                     if (raw < 0 || raw >= n_expert) {
                         continue;
                     }
@@ -693,7 +807,7 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         // check for non-finite values, only checking experts that were routed to and touched
         for (int64_t ex = 0; ex < n_as; ++ex) {
             if (touched[ex] && !all_finite(e.values.data() + ex * ne0, ne0)) {
-                LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname.c_str());
+                LOG_ERR("%s: non-finite values detected in %s\n", __func__, wname_b.c_str());
                 exit(1);
             }
         }
@@ -710,6 +824,8 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
                     save_imatrix(m_last_chunk);
                 }
             }
+        }
+        }
         }
     } else {
         auto & e = m_stats[wname];

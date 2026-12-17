@@ -237,12 +237,14 @@ def write_moe28_tiered(path: Path, *, top_k: list[int], weight_scale: float,
                 perm = perm[::-1].copy()  # deliberately wrong for the negative test
             if invalid_perm and name in invalid_perm:
                 perm[0] = perm[1]  # not a bijection: the loader must reject it
-            tensors[p + f"ffn_{name}_exps.weight"] = bank[cuts[0]:cuts[1]]
-            tensors[p + f"ffn_{name}_exps_t1.weight"] = bank[cuts[1]:cuts[2]]
+            for t in range(len(cuts) - 1):
+                suffix = "" if t == 0 else f"_t{t}"
+                tensors[p + f"ffn_{name}_exps{suffix}.weight"] = bank[cuts[t]:cuts[t + 1]]
             tensors[p + f"ffn_{name}_exps.perm"] = perm.reshape(-1, 1)
 
             # masked-mode tables: router id -> local id in this bank (clamped), and mask
-            for t, suffix in enumerate(("", "_t1")):
+            for t in range(len(cuts) - 1):
+                suffix = "" if t == 0 else f"_t{t}"
                 lo, hi = cuts[t], cuts[t + 1]
                 map_t = np.zeros(N_EXPERT, dtype=np.int32)
                 mask_t = np.zeros(N_EXPERT, dtype=np.float32)
@@ -449,6 +451,18 @@ def main() -> None:
         ok &= compare(args.perplexity, text, "tiered masked",
                       tmp / "tiered.gguf", tmp / "tiered-fused.gguf",
                       extra=["--moe-tier-mode", "masked"])
+
+        # all-experts unit-weight SUM with a single permuted (identity) bank: the
+        # graph's dense gate/up path and banked down path must match the dense model.
+        id_orders = {"gate": [0, 1, 2, 3], "up": [0, 1, 2, 3], "down": [0, 1, 2, 3]}
+        write_moe28(tmp / "tiered-all-ref.gguf", top_k=[N_EXPERT] * N_LAYER, weight_scale=None,
+                    gating="sum", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down)
+        write_moe28_tiered(tmp / "tiered-all.gguf", top_k=[N_EXPERT] * N_LAYER, weight_scale=2.0,
+                    gating="sum", routers=[zeros] * N_LAYER, biases=[None] * N_LAYER,
+                    gate=gate, up=up, down=down, orders=id_orders, cuts=[0, 4])
+        ok &= compare(args.perplexity, text, "sum tiered all-experts dense",
+                      tmp / "tiered-all.gguf", tmp / "tiered-all-ref.gguf")
 
         # negative: a non-bijective permutation must fail the loader
         write_moe28_tiered(tmp / "tiered-invalid.gguf", top_k=[2] * N_LAYER, weight_scale=2.0,

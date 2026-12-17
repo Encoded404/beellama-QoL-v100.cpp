@@ -14,6 +14,7 @@ struct ggml_cuda_topk_moe_args {
     bool prob_bias{};
     bool norm{};
     bool scale{};
+    bool ids_only{}; // SUM gating: top-k expert ids only, no weights tensor
 };
 
 void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,

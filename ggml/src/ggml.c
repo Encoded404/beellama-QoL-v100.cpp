@@ -1169,9 +1169,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GLU",
     "MARS_STATS",
+    "MUL_MAT_ID_BANKS",
+    "MUL_MAT_ID_BANKS_GATE_UP",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1290,9 +1292,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "glu(x)",
     "mars_stats(x)",
+    "X[i]*Y[banks]",
+    "gate_up(X[i]*Y[banks])",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3599,6 +3603,143 @@ struct ggml_tensor * ggml_mul_mat_id_range_acc(
         struct ggml_tensor  * dep) {
     GGML_ASSERT(dst != NULL);
     return ggml_mul_mat_id_range_impl(ctx, as, b, ids, perm, dst, dep, n_expert, lo, hi);
+}
+
+static struct ggml_tensor * ggml_mul_mat_id_banks_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * const * banks,
+        int                   n_banks,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm) {
+    GGML_ASSERT(n_banks > 0 && n_banks <= 8);
+    GGML_ASSERT(banks != NULL);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(b->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == b->ne[2]);
+    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0);
+
+    const struct ggml_tensor * bank0 = banks[0];
+    GGML_ASSERT(bank0 != NULL);
+    GGML_ASSERT(!ggml_is_transposed(bank0));
+    GGML_ASSERT(bank0->ne[3] == 1);
+    GGML_ASSERT(bank0->ne[0] == b->ne[0]);
+
+    int64_t n_expert = 0;
+    for (int i = 0; i < n_banks; ++i) {
+        GGML_ASSERT(banks[i] != NULL);
+        GGML_ASSERT(!ggml_is_transposed(banks[i]));
+        GGML_ASSERT(banks[i]->ne[0] == bank0->ne[0] && banks[i]->ne[1] == bank0->ne[1]);
+        GGML_ASSERT(banks[i]->ne[2] > 0);
+        GGML_ASSERT(banks[i]->ne[3] == 1);
+        n_expert += banks[i]->ne[2];
+    }
+    GGML_ASSERT(perm == NULL || (perm->type == GGML_TYPE_I32 && ggml_nelements(perm) == n_expert));
+
+    const int64_t ne[4] = { bank0->ne[1], ids->ne[0], b->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op = GGML_OP_MUL_MAT_ID_BANKS;
+    for (int i = 0; i < n_banks; ++i) {
+        result->src[i] = banks[i];
+    }
+    result->src[n_banks]     = b;
+    result->src[n_banks + 1] = ids;
+    result->src[n_banks + 2] = perm;
+
+    ggml_set_op_params_i32(result, 0, n_banks);
+    ggml_set_op_params_i32(result, 4, (int) n_expert);
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_banks(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * const * banks,
+        int                   n_banks,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm) {
+    return ggml_mul_mat_id_banks_impl(ctx, banks, n_banks, b, ids, perm);
+}
+
+static struct ggml_tensor * ggml_mul_mat_id_banks_gate_up_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * const * gate_banks,
+        int                   n_gate_banks,
+        struct ggml_tensor  * const * up_banks,
+        int                   n_up_banks,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm_gate,
+        struct ggml_tensor  * perm_up) {
+    GGML_ASSERT(n_gate_banks > 0 && n_gate_banks <= 4);
+    GGML_ASSERT(n_up_banks > 0 && n_up_banks <= 4);
+    GGML_ASSERT(gate_banks != NULL && up_banks != NULL);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(b->ne[3] == 1 && ids->ne[1] == b->ne[2]);
+    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0);
+
+    const struct ggml_tensor * gate0 = gate_banks[0];
+    const struct ggml_tensor * up0   = up_banks[0];
+    GGML_ASSERT(gate0 != NULL && up0 != NULL);
+    GGML_ASSERT(!ggml_is_transposed(gate0) && !ggml_is_transposed(up0));
+    GGML_ASSERT(gate0->ne[0] == b->ne[0] && up0->ne[0] == b->ne[0]);
+    GGML_ASSERT(gate0->ne[1] == up0->ne[1]);
+
+    int64_t n_gate_expert = 0;
+    int64_t n_up_expert   = 0;
+    for (int i = 0; i < n_gate_banks; ++i) {
+        GGML_ASSERT(gate_banks[i] != NULL);
+        GGML_ASSERT(!ggml_is_transposed(gate_banks[i]));
+        GGML_ASSERT(gate_banks[i]->ne[0] == gate0->ne[0] && gate_banks[i]->ne[1] == gate0->ne[1]);
+        GGML_ASSERT(gate_banks[i]->ne[2] > 0 && gate_banks[i]->ne[3] == 1);
+        n_gate_expert += gate_banks[i]->ne[2];
+    }
+    for (int i = 0; i < n_up_banks; ++i) {
+        GGML_ASSERT(up_banks[i] != NULL);
+        GGML_ASSERT(!ggml_is_transposed(up_banks[i]));
+        GGML_ASSERT(up_banks[i]->ne[0] == up0->ne[0] && up_banks[i]->ne[1] == up0->ne[1]);
+        GGML_ASSERT(up_banks[i]->ne[2] > 0 && up_banks[i]->ne[3] == 1);
+        n_up_expert += up_banks[i]->ne[2];
+    }
+    GGML_ASSERT(n_gate_expert == n_up_expert);
+    const int64_t n_expert = n_gate_expert;
+    GGML_ASSERT(perm_gate == NULL || (perm_gate->type == GGML_TYPE_I32 && ggml_nelements(perm_gate) == n_expert));
+    GGML_ASSERT(perm_up   == NULL || (perm_up->type   == GGML_TYPE_I32 && ggml_nelements(perm_up)   == n_expert));
+
+    const int64_t ne[4] = { 2*gate0->ne[1], ids->ne[0], b->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    result->op = GGML_OP_MUL_MAT_ID_BANKS_GATE_UP;
+    for (int i = 0; i < n_gate_banks; ++i) {
+        result->src[i] = gate_banks[i];
+    }
+    for (int i = 0; i < n_up_banks; ++i) {
+        result->src[4 + i] = up_banks[i];
+    }
+    result->src[8]  = b;
+    result->src[9]  = ids;
+    result->src[10] = perm_gate;
+    result->src[11] = perm_up;
+
+    ggml_set_op_params_i32(result, 0, n_gate_banks);
+    ggml_set_op_params_i32(result, 4, n_up_banks);
+    ggml_set_op_params_i32(result, 8, (int) n_expert);
+    return result;
+}
+
+struct ggml_tensor * ggml_mul_mat_id_banks_gate_up(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * const * gate_banks,
+        int                   n_gate_banks,
+        struct ggml_tensor  * const * up_banks,
+        int                   n_up_banks,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * perm_gate,
+        struct ggml_tensor  * perm_up) {
+    return ggml_mul_mat_id_banks_gate_up_impl(ctx, gate_banks, n_gate_banks, up_banks, n_up_banks,
+        b, ids, perm_gate, perm_up);
 }
 
 // ggml_out_prod

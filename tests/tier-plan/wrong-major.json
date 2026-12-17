@@ -1,5 +1,5 @@
 {
-  "format": "beellama.expert-tiers.v4",
+  "format": "beellama.expert-tiers.v5",
   "n_expert": 6,
   "layers": {
     "0": {

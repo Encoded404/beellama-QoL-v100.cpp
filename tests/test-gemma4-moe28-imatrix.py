@@ -86,6 +86,39 @@ def main() -> int:
                     ok &= good
                     print(f"[{name}] counts = {got:g} {'PASS' if good else 'FAIL'}")
 
+    # All-experts unit-weight SUM uses the dense gate/up path (flattened bank
+    # weight in a regular MUL_MAT). Its per-expert imatrix stats must still be
+    # recorded under the bank tensor name.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        text = tmp / "text.txt"
+        text.write_text("the quick brown fox jumps over the lazy dog\n" * 4, encoding="utf-8")
+        model = tmp / "all-experts.gguf"
+        id_orders = {proj: [0, 1, 2, 3] for proj in ("gate", "up", "down")}
+        parity.write_moe28_tiered(
+            model, top_k=[parity.N_EXPERT] * parity.N_LAYER, weight_scale=2.0, gating="sum",
+            routers=[zeros] * parity.N_LAYER, biases=[None] * parity.N_LAYER,
+            gate=gate, up=up, down=down, orders=id_orders, cuts=[0, 4])
+        dat = tmp / "all.dat"
+        import subprocess
+        proc = subprocess.run(
+            [str(args.imatrix), "-m", str(model), "-f", str(text), "-o", str(dat),
+             "-c", "64", "-b", "64", "-ub", "64", "--chunks", "3", "-t", "1", "-ngl", "0"],
+            capture_output=True, text=True)
+        if proc.returncode != 0 or not dat.is_file():
+            sys.stderr.write(proc.stdout[-4000:])
+            sys.stderr.write(proc.stderr[-4000:])
+            print("FAIL: llama-imatrix did not produce an imatrix for all-experts")
+            return 1
+        counts = read_counts(dat)
+        for il in range(parity.N_LAYER):
+            for proj in ("gate", "up", "down"):
+                name = f"blk.{il}.ffn_{proj}_exps.weight"
+                got = counts.get(name, 0.0)
+                good = got > 0.0
+                ok &= good
+                print(f"[{name} all-experts] counts = {got:g} {'PASS' if good else 'FAIL'}")
+
     print("all cases passed" if ok else "some cases failed")
     return 0 if ok else 1
 

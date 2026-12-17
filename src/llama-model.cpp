@@ -1678,8 +1678,9 @@ bool llama_model_base::validate_moe_tiers() {
 
     bool native = true;
 
-    auto check_bank = [&](const llama_expert_bank & bank) -> bool {
+    auto check_bank = [&](llama_expert_bank & bank) -> bool {
         if (!bank.tiered()) {
+            bank.perm_identity = true;
             return true;
         }
         if (bank.tiers.empty() || bank.offsets.size() != bank.tiers.size() + 1) {
@@ -1692,16 +1693,21 @@ bool llama_model_base::validate_moe_tiers() {
             return false;
         }
 
+        bank.perm_identity = true;
         if (bank.perm) {
             std::vector<int32_t> perm((size_t) hparams.n_expert);
             ggml_backend_tensor_get(bank.perm, perm.data(), 0, perm.size()*sizeof(int32_t));
             std::vector<uint8_t> seen((size_t) hparams.n_expert, 0);
-            for (int32_t v : perm) {
-                if (v < 0 || v >= hparams.n_expert || seen[v]) {
+            for (size_t i = 0; i < perm.size(); ++i) {
+                const int32_t v = perm[i];
+                if (v < 0 || v >= (int32_t) hparams.n_expert || seen[v]) {
                     LLAMA_LOG_ERROR("%s: .perm is not a bijection over [0,%d)\n", __func__, (int) hparams.n_expert);
                     return false;
                 }
                 seen[v] = 1;
+                if (v != (int32_t) i) {
+                    bank.perm_identity = false;
+                }
             }
         }
 
@@ -1743,10 +1749,18 @@ bool llama_model_base::validate_moe_tiers() {
         ggml_context * ctx = ggml_init(ip);
         ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bank.tiers[0]->ne[0], 1, 1);
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
-        ggml_tensor * op = ggml_mul_mat_id_range(ctx, bank.tiers[0], b, ids, bank.perm,
-                (int) bank.n_expert(), (int) bank.offsets[0], (int) bank.offsets[1]);
+        std::vector<ggml_tensor *> probe_banks;
+        probe_banks.reserve(bank.tiers.size());
+        for (ggml_tensor * t : bank.tiers) {
+            probe_banks.push_back(ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], t->ne[2]));
+        }
+        ggml_tensor * probe_perm = bank.perm
+            ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, (int64_t) bank.n_expert())
+            : nullptr;
+        ggml_tensor * op = ggml_mul_mat_id_banks(ctx, probe_banks.data(), (int) probe_banks.size(),
+                b, ids, probe_perm);
         if (!ggml_backend_dev_supports_op(dev, op)) {
-            LLAMA_LOG_WARN("%s: backend does not support the range op (native disabled)\n", __func__);
+            LLAMA_LOG_WARN("%s: backend does not support the banked range op (native disabled)\n", __func__);
             native = false;
         }
         ggml_free(ctx);
@@ -1773,6 +1787,58 @@ bool llama_model_base::validate_moe_tiers() {
             ggml_backend_tensor_get(up_bank.perm,   b.data(), 0, n*sizeof(int32_t));
             if (a == b) {
                 up_bank.perm = gate_bank.perm;
+            }
+        }
+
+        bool fuse_gate_up = gate_bank.tiered() && up_bank.tiered() &&
+            gate_bank.tiers.size() <= 4 && up_bank.tiers.size() <= 4 &&
+            layer.ffn_gate_exps != nullptr &&
+            layer.ffn_gate_exps_s == nullptr && layer.ffn_up_exps_s == nullptr &&
+            gate_bank.n_expert() == up_bank.n_expert() &&
+            gate_bank.tiers[0]->ne[0] == up_bank.tiers[0]->ne[0] &&
+            gate_bank.tiers[0]->ne[1] == up_bank.tiers[0]->ne[1];
+        if (fuse_gate_up) {
+            for (ggml_tensor * t : gate_bank.tiers) fuse_gate_up = fuse_gate_up && ggml_is_quantized(t->type);
+            for (ggml_tensor * t : up_bank.tiers)   fuse_gate_up = fuse_gate_up && ggml_is_quantized(t->type);
+        }
+        if (fuse_gate_up) {
+            ggml_backend_buffer_t buf = gate_bank.tiers[0]->buffer;
+            ggml_backend_buffer_type_t buft = buf ? ggml_backend_buffer_get_type(buf) : nullptr;
+            ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            if (!dev && buft && ggml_backend_buft_is_host(buft)) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
+            if (dev) {
+                for (ggml_tensor * t : up_bank.tiers) {
+                    ggml_backend_buffer_type_t t_buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+                    ggml_backend_dev_t t_dev = t_buft ? ggml_backend_buft_get_device(t_buft) : nullptr;
+                    if (!t_dev && t_buft && ggml_backend_buft_is_host(t_buft)) {
+                        t_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                    }
+                    if (t_dev != dev) {
+                        LLAMA_LOG_WARN("%s: fused gate/up bank device differs (native disabled)\n", __func__);
+                        native = false;
+                        break;
+                    }
+                }
+            }
+            if (dev) {
+                ggml_init_params ip = { 1024*1024, nullptr, true };
+                ggml_context * ctx = ggml_init(ip);
+                std::vector<ggml_tensor *> gb, ub;
+                for (ggml_tensor * t : gate_bank.tiers) gb.push_back(ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], t->ne[2]));
+                for (ggml_tensor * t : up_bank.tiers)   ub.push_back(ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], t->ne[2]));
+                ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gate_bank.tiers[0]->ne[0], 1, 1);
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, 1);
+                ggml_tensor * pg = gate_bank.perm ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, (int64_t) gate_bank.n_expert()) : nullptr;
+                ggml_tensor * pu = up_bank.perm ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, (int64_t) up_bank.n_expert()) : nullptr;
+                ggml_tensor * op = ggml_mul_mat_id_banks_gate_up(ctx, gb.data(), (int) gb.size(), ub.data(), (int) ub.size(),
+                        x, ids, pg, pu);
+                if (!ggml_backend_dev_supports_op(dev, op)) {
+                    LLAMA_LOG_WARN("%s: backend does not support the fused gate/up banked op (native disabled)\n", __func__);
+                    native = false;
+                }
+                ggml_free(ctx);
             }
         }
     }

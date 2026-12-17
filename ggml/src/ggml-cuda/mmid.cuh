@@ -28,6 +28,10 @@ void ggml_cuda_launch_mm_ids_helper_range(
         int n_experts, int n_tokens, int n_expert_used, int nchannels_y, int si1, int sis1, bool write_inverse,
         ggml_cuda_mmid_range range, cudaStream_t stream);
 
+// Fill an int32 device array with a constant (used to point unowned ids pairs at a
+// harmless scratch row before the inverse compaction map is built).
+void ggml_cuda_mmid_fill_i32(int32_t * data, int32_t value, int64_t n, cudaStream_t stream);
+
 // Writes zero to dst[:, id, token] for ids pairs whose router-order id is invalid.
 // Pairs with a valid id are never touched, so this is idempotent across banks.
 void ggml_cuda_mmid_range_zero_invalid(

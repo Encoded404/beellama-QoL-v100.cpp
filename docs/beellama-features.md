@@ -988,18 +988,24 @@ back to the full-width size; the saving then returns only after a restart.
 ## Tiered MoE experts
 
 `gemma4-moe28` can load per-expert quantized banks: each of gate, up and down
-has its own expert order, tier cuts and per-tier GGML type. The tier assignment
-is produced outside the repo; the converter validates the plan and writes
-`ffn_<P>_exps[_tN].weight`, a per-projection `.perm` (router id to bank slot),
+has its own expert order and per-type GGML banks (v3 tier plans, v2
+normalization, or v4 per-router-expert `types`). The assignment is produced
+outside the repo; the converter validates the plan and writes
+`ffn_<P>_exps[_tN].weight`, a per-projection `.perm` (router id to global slot),
 masked-mode `.map`/`.mask` tables and the file-global `moe.tier_recipe`
 provenance key. Gate/up remain paired per router expert by the ids pair index
 even when their bank orders differ.
 
 Use `--moe-tier-mode auto|native|masked|refuse` (default `auto`). `auto` selects
-the native range op only when every bank's backend supports it; otherwise
-context creation fails instead of silently falling back to CPU. `masked` uses
-the existing `mul_mat_id` plus the per-tier tables and is slower. CPU and CUDA
-have native range paths; other backends default-deny. See
+the native banked op only when every bank's backend supports it; otherwise
+context creation fails instead of silently falling back to CPU. Native uses
+`GGML_OP_MUL_MAT_ID_BANKS` with one shared pair compaction and activation
+quantization over the concatenated bank slot space, then type-optimal owned-only
+MMVQ/MMQ launches; gate/up may use the fused banked gate/up op when both are
+tiered quantized banks. `masked` uses the existing `mul_mat_id` plus the
+per-bank tables and is slower. CPU and CUDA have native banked paths; other
+backends default-deny. CUDA also groups multi-token decode by expert and fuses
+the unit-weight SUM reduction/top-k paths. See
 [moe-expert-tiers.md](moe-expert-tiers.md).
 
 ## Removed systems

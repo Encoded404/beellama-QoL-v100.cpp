@@ -61,6 +61,7 @@ import gguf
 FORMAT_V1 = "beellama.expert-tiers.v1"
 FORMAT_V2 = "beellama.expert-tiers.v2"
 FORMAT_V3 = "beellama.expert-tiers.v3"
+FORMAT_V4 = "beellama.expert-tiers.v4"
 
 #: The normalized format a v2 plan is lifted to.
 NORMALIZED_FORMAT = FORMAT_V3
@@ -80,6 +81,7 @@ TIER_REPORT_FILENAME = "model.tier-report.json"
 _TOP_LEVEL_KEYS = frozenset({"format", "n_expert", "layers", "palette", "budget", "metrics", "source"})
 _PROJECTION_V3_KEYS = frozenset({"order", "cuts"})
 _PROJECTION_V2_KEYS = frozenset({"tiers"})
+_PROJECTION_V4_KEYS = frozenset({"types", "order"})
 
 
 # name (lower case, as used in a recipe) -> (block size, type size)
@@ -99,14 +101,15 @@ def known_quant_types() -> tuple[str, ...]:
     return tuple(sorted(_QUANT_TRAITS))
 
 
-def normalize_quant_type(name: str) -> str:
+def normalize_quant_type(name: str, context: str | None = None) -> str:
     """Validate a palette type name and return its canonical lower-case form."""
+    prefix = f"{context}: " if context else ""
     if not isinstance(name, str):
-        raise TierPlanError(f"palette entry {name!r} is not a string")
+        raise TierPlanError(f"{prefix}palette entry {name!r} is not a string")
     key = name.strip().lower()
     if key not in _QUANT_TRAITS:
         raise TierPlanError(
-            f"unknown quantization type {name!r} in palette; known types: "
+            f"{prefix}unknown quantization type {name!r} in palette; known types: "
             + ", ".join(known_quant_types())
         )
     return key
@@ -208,6 +211,49 @@ def _normalize_v2_tiers(raw: Any, il: int, proj: str, n_expert: int) -> tuple[tu
     return tuple(order), tuple(cuts)
 
 
+def _normalize_v4_types(
+    raw_types: Any,
+    raw_order: Any,
+    il: int,
+    proj: str,
+    n_expert: int,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[str, ...]]:
+    """Normalize per-router-expert types into banks grouped by type.
+
+    The first occurrence of a type in router-id order determines bank order; experts
+    within a bank follow the optional ``order`` permutation when present, otherwise
+    ascending router id. The physical file is identical to an equivalent v3 tier plan.
+    """
+    if not isinstance(raw_types, list):
+        raise TierPlanError(f"layer {il} {proj}: 'types' must be a list of {n_expert} type names")
+    if len(raw_types) != n_expert:
+        raise TierPlanError(
+            f"layer {il} {proj}: 'types' has {len(raw_types)} entries, expected {n_expert}"
+        )
+    types = tuple(
+        normalize_quant_type(entry, f"layer {il} {proj}: 'types'[{idx}]")
+        for idx, entry in enumerate(raw_types)
+    )
+    order_hint = (
+        _parse_order(raw_order, il, proj, n_expert) if raw_order is not None else tuple(range(n_expert))
+    )
+    rank = {expert: index for index, expert in enumerate(order_hint)}
+    palette = tuple(dict.fromkeys(types))
+    if len(palette) > MAX_TIERS:
+        raise TierPlanError(
+            f"layer {il} {proj}: {len(palette)} distinct types exceed the maximum of {MAX_TIERS} "
+            "(bank names are _t1 … _t7)"
+        )
+    order: list[int] = []
+    cuts: list[int] = [0]
+    for quant in palette:
+        members = sorted((expert for expert in range(n_expert) if types[expert] == quant),
+                         key=lambda expert: rank[expert])
+        order.extend(members)
+        cuts.append(len(order))
+    return tuple(order), tuple(cuts), palette
+
+
 def _parse_palette(
     palette_raw: Mapping[str, Any],
     il: int,
@@ -225,7 +271,10 @@ def _parse_palette(
             f"palette[{proj!r}] has {len(raw)} entries, expected {n_tiers} "
             f"(one per tier of every layer's {proj} projection)"
         )
-    return tuple(normalize_quant_type(entry) for entry in raw)
+    return tuple(
+        normalize_quant_type(entry, f"layer {il} palette[{proj!r}][{idx}]")
+        for idx, entry in enumerate(raw)
+    )
 
 
 def _check_bank_dims(
@@ -314,6 +363,18 @@ class TierProjection:
             masks.append(1.0 if inside else 0.0)
         return maps, masks
 
+    def type_of_router(self, router_id: int) -> str:
+        """Quantization type assigned to a router-order expert."""
+        slot = self.perm[router_id]
+        for tier in range(self.n_tiers):
+            lo, hi = self.tier_range(tier)
+            if lo <= slot < hi:
+                return self.palette[tier]
+        raise IndexError(router_id)
+
+    def types_by_router(self) -> tuple[str, ...]:
+        return tuple(self.type_of_router(r) for r in range(len(self.order)))
+
     def tier_bytes(self, bank_dims: tuple[int, int], tier: int) -> int:
         ne0, ne1 = bank_dims
         count = self.counts[tier]
@@ -346,11 +407,11 @@ class TierPlan:
 
     @property
     def major(self) -> int:
-        return 3
+        return 4 if self.source_format == FORMAT_V4 else 3
 
     @property
     def recipe(self) -> str:
-        return f"v3:{self.digest}"
+        return f"v{self.major}:{self.digest}"
 
     def projection(self, il: int, proj: str) -> TierProjection:
         try:
@@ -383,6 +444,8 @@ class TierPlan:
                     "palette": list(tier_plan.palette),
                     "tiers": [],
                 }
+                if self.source_format == FORMAT_V4:
+                    project_report["types"] = list(tier_plan.types_by_router())
                 if bank_dims is not None:
                     project_report["bytes"] = tier_plan.total_bytes(bank_dims[proj])
                 for tier in range(tier_plan.n_tiers):
@@ -416,9 +479,10 @@ class TierPlan:
 def _canonical_digest(
     n_expert: int,
     layers: Mapping[int, Mapping[str, TierProjection]],
+    digest_format: str = FORMAT_V3,
 ) -> str:
     payload = {
-        "format": FORMAT_V3,
+        "format": digest_format,
         "n_expert": n_expert,
         "layers": {
             str(il): {
@@ -466,10 +530,13 @@ def parse_tier_plan(
     elif fmt == FORMAT_V3:
         major = 3
         projection_keys = _PROJECTION_V3_KEYS
+    elif fmt == FORMAT_V4:
+        major = 4
+        projection_keys = _PROJECTION_V4_KEYS
     else:
         raise TierPlanError(
             f"{source}: unsupported tier-plan format {fmt!r}; "
-            f"expected {FORMAT_V3!r} or {FORMAT_V2!r}"
+            f"expected {FORMAT_V4!r}, {FORMAT_V3!r} or {FORMAT_V2!r}"
         )
 
     n_expert = data.get("n_expert")
@@ -521,15 +588,22 @@ def parse_tier_plan(
         )
 
     palette_raw = data.get("palette")
-    if palette_raw is None:
-        raise TierPlanError(
-            f"{source}: missing required 'palette'; v3/v2 plans need one type per projection per tier"
+    if major != 4:
+        if palette_raw is None:
+            raise TierPlanError(
+                f"{source}: missing required 'palette'; v3/v2 plans need one type per projection per tier"
+            )
+        if not isinstance(palette_raw, dict):
+            raise TierPlanError(f"{source}: 'palette' must be an object keyed by projection")
+        _check_unknown_fields(
+            palette_raw, frozenset(PROJECTIONS), "palette", warnings
         )
-    if not isinstance(palette_raw, dict):
-        raise TierPlanError(f"{source}: 'palette' must be an object keyed by projection")
-    _check_unknown_fields(
-        palette_raw, frozenset(PROJECTIONS), "palette", warnings
-    )
+    elif palette_raw is not None:
+        # v4 carries per-expert types directly; an optional legacy palette is ignored.
+        if not isinstance(palette_raw, dict):
+            raise TierPlanError(f"{source}: 'palette' must be an object keyed by projection")
+        _warn(warnings, f"{source}: v4 plan's top-level 'palette' is ignored; types are per-router")
+        _check_unknown_fields(palette_raw, frozenset(PROJECTIONS), "palette (ignored in v4)", warnings)
 
     layers: dict[int, dict[str, TierProjection]] = {}
     for il in sorted(layers_by_id):
@@ -551,18 +625,25 @@ def parse_tier_plan(
                     raise TierPlanError(f"layer {il} {proj}: missing required field 'cuts'")
                 order = _parse_order(raw_projection["order"], il, proj, n_expert)
                 cuts = _parse_cuts(raw_projection["cuts"], il, proj, n_expert)
+                palette = _parse_palette(palette_raw, il, proj, len(cuts) - 1, warnings)
+            elif major == 4:
+                if "types" not in raw_projection:
+                    raise TierPlanError(f"layer {il} {proj}: missing required v4 field 'types'")
+                order, cuts, palette = _normalize_v4_types(
+                    raw_projection["types"], raw_projection.get("order"), il, proj, n_expert
+                )
             else:
                 if "tiers" not in raw_projection:
                     raise TierPlanError(f"layer {il} {proj}: missing required v2 field 'tiers'")
                 order, cuts = _normalize_v2_tiers(raw_projection["tiers"], il, proj, n_expert)
-            palette = _parse_palette(palette_raw, il, proj, len(cuts) - 1, warnings)
+                palette = _parse_palette(palette_raw, il, proj, len(cuts) - 1, warnings)
             layer[proj] = TierProjection(name=proj, order=order, cuts=cuts, palette=palette)
         layers[il] = layer
 
     if bank_dims is not None:
         _check_bank_dims(layers, bank_dims)
 
-    digest = _canonical_digest(n_expert, layers)
+    digest = _canonical_digest(n_expert, layers, FORMAT_V4 if fmt == FORMAT_V4 else FORMAT_V3)
     return TierPlan(
         source_format=fmt,
         n_expert=n_expert,

@@ -10,6 +10,20 @@
   `--fail-on-fallback`, a read-back verifier, tiered parity tests, and a
   benchmark-record script. The tier assignment and quality sweeps remain
   external.
+- Replace the tiered MoE runtime's per-bank map/scatter chain with
+  `GGML_OP_MUL_MAT_ID_BANKS`: one shared pair compaction and activation
+  quantization over the concatenated bank slot space, then owned-only
+  type-optimal MMVQ/MMQ launches (the range MMVQ path now uses the same compact
+  bounds kernel). Add `GGML_OP_MUL_MAT_ID_BANKS_GATE_UP` for fused gate/up
+  projection with independent perms/types and shared decode activation
+  quantization, a v4 per-router-expert `types` plan schema
+  (`beellama.expert-tiers.v4`, `v4:<sha256>` recipe), CPU routed tiled K-quant
+  support, imatrix collection for the banked op, and general MoE fusions for
+  grouped multi-token MMVQ, unit-weight reduction (k up to the model's k) and
+  SUM-gating top-k. Unit-weight all-experts layers now skip router/top-k and
+  use a dense gate/up view when the bank is homogeneous and identity-ordered.
+  Tier docs and the benchmark-record script were updated; no new GPU benchmark
+  claim is included because this workspace has no CUDA device.
 
 
 ## Fork-specific changes (QoL branch)

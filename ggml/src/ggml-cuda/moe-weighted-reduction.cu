@@ -14,12 +14,14 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
 
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+    const float    first_w     = weights != nullptr ? weights[first_row] : 1.0f;
+    float          sum         = (experts[first_row * n_embd + col] * first_scale) * first_w;
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
+        const float   w     = weights != nullptr ? weights[row] : 1.0f;
+        sum += (experts[row * n_embd + col] * scale) * w;
     }
     dst[token * n_embd + col] = sum;
 }
@@ -44,11 +46,11 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         weights,
                                          ggml_tensor *               dst) {
     GGML_ASSERT(experts->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights == nullptr || weights->type == GGML_TYPE_F32);
     GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(experts));
-    GGML_ASSERT(ggml_is_contiguous(weights));
+    GGML_ASSERT(weights == nullptr || ggml_is_contiguous(weights));
     GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
     GGML_ASSERT(ggml_is_contiguous(dst));
 
@@ -59,7 +61,7 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
 
     launch_moe_weighted_reduction((const float *) experts->data,
                                   expert_scale ? (const float *) expert_scale->data : nullptr,
-                                  (const float *) weights->data,
+                                  weights ? (const float *) weights->data : nullptr,
                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
     CUDA_CHECK(cudaGetLastError());
 }

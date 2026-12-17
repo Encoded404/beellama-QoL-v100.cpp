@@ -651,11 +651,17 @@ static size_t ggml_tiled_ws_size(void) {
     return TILED_WS_SLOT; // clean 512KB slot, rounded up from sizeof(tiled_ws)
 }
 
-size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
-    if (! ggml_tiled_supported(dst->src[0], dst->src[1])) {
+size_t ggml_tiled_wdata_size_src(int n_tasks,
+                                 const struct ggml_tensor * src0,
+                                 const struct ggml_tensor * src1) {
+    if (! ggml_tiled_supported(src0, src1)) {
         return 0; // unsupported, don't allocate
     }
     return 64 + n_tasks * ggml_tiled_ws_size();  // 64 for alignment plus one 512KB slot per thread
+}
+
+size_t ggml_tiled_wdata_size(int n_tasks, struct ggml_tensor * dst) {
+    return ggml_tiled_wdata_size_src(n_tasks, dst->src[0], dst->src[1]);
 }
 
 

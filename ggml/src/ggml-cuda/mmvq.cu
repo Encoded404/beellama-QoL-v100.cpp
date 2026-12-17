@@ -993,6 +993,103 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+
+// Grouped MUL_MAT_ID-style MMVQ over owned pairs only.
+//
+// Grid: (ceil(nrows_x / rows_per_cuda_block), bank_n_experts)
+// Each block handles one local expert's compact pair list. Pairs are sorted by
+// expert in the shared global slot space, so an expert's pairs are contiguous in
+// ids_dst / the activation buffer. This removes the per-bank waste of the old
+// range path and also groups tokens that select the same expert for T > 1.
+template <ggml_type type, bool small_k = false, bool halve_iters = false>
+__launch_bounds__(calc_nwarps(type, 1, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_bounds(
+        const void * vx_ptr, const void * vy_ptr,
+        const int32_t * ids_dst, const int32_t * expert_bounds,
+        float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_channel_x,
+        const uint32_t stride_token_y, const uint32_t n_expert_used,
+        const uint32_t dst_slot_stride, const uint32_t dst_token_stride,
+        const int nwarps, const int rows_per_cuda_block) {
+    const void    * GGML_CUDA_RESTRICT vx = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT bounds = expert_bounds;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    constexpr int nwarps_max = calc_nwarps(type, 1, table_id, small_k, halve_iters);
+    constexpr int rows_per_cuda_block_max = calc_rows_per_block(1, table_id, small_k, nwarps_max);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int tid = warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rows_per_cuda_block*blockIdx.x;
+    const int blocks_per_row_x = ncols_x / qk;
+    const int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    const int expert = blockIdx.y;
+    const int col_low  = bounds[expert + 0];
+    const int col_high = bounds[expert + 1];
+    if (col_low >= col_high) {
+        return;
+    }
+
+    __shared__ float tmp_shared[nwarps_max-1 > 0 ? nwarps_max-1 : 1][rows_per_cuda_block_max][warp_size];
+
+    const int kbx_offset = expert*stride_channel_x + row0*stride_row_x;
+
+    for (int cc = col_low; cc < col_high; ++cc) {
+        const uint32_t pair = (uint32_t) ids_dst[cc];
+        const uint32_t token = pair / n_expert_used;
+
+        const block_q8_1 * y = ((const block_q8_1 *) vy) + (size_t) token*stride_token_y;
+
+        float tmp[rows_per_cuda_block_max] = { 0.0f };
+        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            const int kby = kbx * (qk/QK8_1);
+            const int kqs = vdr * (tid % (qi/vdr));
+
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                if (row0 + i < nrows_x) {
+                    tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                }
+            }
+        }
+
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                tmp_shared[threadIdx.y-1][i][threadIdx.x] = tmp[i];
+            }
+        }
+        __syncthreads();
+
+        if (threadIdx.y == 0) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                if (row0 + i >= nrows_x) {
+                    continue;
+                }
+#pragma unroll
+                for (int l = 0; l < nwarps-1; ++l) {
+                    tmp[i] += tmp_shared[l][i][threadIdx.x];
+                }
+                tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
+                if (threadIdx.x == i) {
+                    const uint32_t slot = pair % n_expert_used;
+                    dst[slot*dst_slot_stride + token*dst_token_stride + row0 + i] = tmp[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -1774,6 +1871,274 @@ void ggml_cuda_mul_mat_vec_q(
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+}
+
+
+template <ggml_type type>
+static void mul_mat_vec_q_bounds_launch_type(
+        const void * vx, const void * vy, const int32_t * ids_dst, const int32_t * expert_bounds, float * dst,
+        const int ncols_x, const int nrows_x, const int n_experts_bank,
+        const int stride_row_x, const int stride_channel_x, const int stride_token_y, const int n_expert_used,
+        const int dst_slot_stride, const int dst_token_stride, cudaStream_t stream) {
+    const int device = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+
+    const int blocks_per_row_x = ncols_x / qk;
+    const int blocks_per_iter_1warp = vdr * warp_size / qi;
+    const int nwarps0 = calc_nwarps(type, 1, table_id);
+
+    bool use_small_k = nwarps0 > 1 && blocks_per_row_x < nwarps0 * blocks_per_iter_1warp;
+    if (GGML_CUDA_CC_IS_CDNA(cc) && (type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_PQ2_0)) {
+        use_small_k = false;
+    }
+
+    constexpr std::array<ggml_type, 2> iq_slow_turing = { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S };
+    constexpr std::array<ggml_type, 8> iq_slow_other = {
+        GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
+        GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
+    };
+    constexpr std::array<ggml_type, 3> slow_pascal = { GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K };
+
+    const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+    const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+
+    if (is_nvidia_turing_plus) {
+        if (std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
+            use_small_k = false;
+        }
+    } else if (std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end() ||
+            (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
+            GGML_CUDA_CC_IS_RDNA(cc)) {
+        use_small_k = false;
+    }
+
+    if (use_small_k) {
+        const mmvq_launch_params dims = calc_launch_params<type>(1, nrows_x, n_experts_bank, 1, warp_size, table_id, true, false);
+        mul_mat_vec_q_bounds<type, true, false><<<dims.block_nums, dims.block_dims, 0, stream>>>(
+            vx, vy, ids_dst, expert_bounds, dst, ncols_x, nrows_x,
+            stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+            dst_slot_stride, dst_token_stride, dims.nwarps, dims.rows_per_cuda_block);
+    } else {
+        const mmvq_launch_params dims = calc_launch_params<type>(1, nrows_x, n_experts_bank, 1, warp_size, table_id, false, false);
+        mul_mat_vec_q_bounds<type, false, false><<<dims.block_nums, dims.block_dims, 0, stream>>>(
+            vx, vy, ids_dst, expert_bounds, dst, ncols_x, nrows_x,
+            stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+            dst_slot_stride, dst_token_stride, dims.nwarps, dims.rows_per_cuda_block);
+    }
+}
+
+static void mul_mat_vec_q_bounds_switch_type(
+        const void * vx, const ggml_type type_x, const void * vy,
+        const int32_t * ids_dst, const int32_t * expert_bounds, float * dst,
+        const int ncols_x, const int nrows_x, const int n_experts_bank,
+        const int stride_row_x, const int stride_channel_x, const int stride_token_y, const int n_expert_used,
+        const int dst_slot_stride, const int dst_token_stride, cudaStream_t stream) {
+    switch (type_x) {
+        case GGML_TYPE_Q1_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q1_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q2_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q2_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_PQ2_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_PQ2_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_PTQ1_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_PTQ1_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q4_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q4_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q4_1:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q4_1>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q5_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q5_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q5_1:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q5_1>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q6_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q6_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q6_1:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q6_1>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q3_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q3_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q3_1:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q3_1>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q2_0S:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q2_0S>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q2_1:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q2_1>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q8_0:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q8_0>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_MXFP4:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_MXFP4>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_NVFP4:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_NVFP4>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q2_K:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q2_K>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q3_K:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q3_K>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q4_K:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q4_K>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q5_K:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q5_K>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_Q6_K:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_Q6_K>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_XXS:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ2_XXS>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_XS:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ2_XS>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ2_S:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ2_S>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ3_XXS>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ1_S:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ1_S>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ1_M:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ1_M>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ4_NL>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ4_XS>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        case GGML_TYPE_IQ3_S:
+            mul_mat_vec_q_bounds_launch_type<GGML_TYPE_IQ3_S>(vx, vy, ids_dst, expert_bounds, dst,
+                ncols_x, nrows_x, n_experts_bank, stride_row_x, stride_channel_x, stride_token_y, n_expert_used,
+                dst_slot_stride, dst_token_stride, stream);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+            break;
+    }
+}
+
+int64_t ggml_cuda_q8_1_activation_nbytes(const ggml_tensor * src1, int64_t ne10_padded) {
+    return src1->ne[3]*src1->ne[2]*src1->ne[1]*ne10_padded * (int64_t) sizeof(block_q8_1) / QK8_1;
+}
+
+void ggml_cuda_quantize_activation_q8_1(const ggml_tensor * src1, ggml_type type_x,
+        int64_t ne10_padded, void * dst, int64_t * token_stride, cudaStream_t stream) {
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->ne[1] == 1);
+    const size_t ts_src1 = ggml_type_size(src1->type);
+    const int64_t s11 = src1->nb[1] / ts_src1;
+    const int64_t s12 = src1->nb[2] / ts_src1;
+    const int64_t s13 = src1->nb[3] / ts_src1;
+    quantize_row_q8_1_cuda((const float *) src1->data, nullptr, dst, type_x,
+        src1->ne[0], s11, s12, s13, ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
+    *token_stride = src1->ne[1] * (ne10_padded / QK8_1);
+}
+
+void ggml_cuda_mul_mat_vec_q_bounds(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const void * y_q8_1, int64_t y_token_stride,
+        const int32_t * ids_dst, const int32_t * expert_bounds,
+        ggml_tensor * dst, int64_t n_expert_used, cudaStream_t stream) {
+    GGML_ASSERT(ggml_is_quantized(src0->type));
+    GGML_ASSERT(src0->ne[1] == dst->ne[0]);
+    const int64_t ncols_x      = src0->ne[0];
+    const int64_t nrows_x      = src0->ne[1];
+    const int64_t n_experts    = src0->ne[2];
+    const size_t  ts_src0      = ggml_type_size(src0->type);
+    const size_t  ts_dst       = ggml_type_size(dst->type);
+    const int64_t stride_row_x = src0->nb[1] / ts_src0;
+    const int64_t stride_ch_x  = src0->nb[2] / ts_src0;
+    const int64_t dst_slot     = dst->nb[1] / ts_dst;
+    const int64_t dst_token    = dst->nb[2] / ts_dst;
+
+    mul_mat_vec_q_bounds_switch_type(src0->data, src0->type, y_q8_1, ids_dst, expert_bounds,
+        (float *) dst->data, (int) ncols_x, (int) nrows_x, (int) n_experts,
+        (int) stride_row_x, (int) stride_ch_x, (int) y_token_stride, (int) n_expert_used,
+        (int) dst_slot, (int) dst_token, stream);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_op_mul_mat_vec_q(

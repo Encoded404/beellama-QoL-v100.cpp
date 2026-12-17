@@ -668,6 +668,9 @@ extern "C" {
 
         GGML_OP_MARS_STATS, // per-row top-1 and k-th largest logit (MARS relaxed verification)
 
+        GGML_OP_MUL_MAT_ID_BANKS, // heterogeneous expert banks (one bank per quantization type)
+        GGML_OP_MUL_MAT_ID_BANKS_GATE_UP, // fused gate/up over heterogeneous banks (shared activation)
+
         GGML_OP_COUNT,
     };
 
@@ -1604,6 +1607,35 @@ extern "C" {
             int                   lo,
             int                   hi,
             struct ggml_tensor  * dep);
+
+    // Indirect matrix multiplication over a heterogeneous set of expert banks.
+    // banks[0..n_banks-1] are contiguous ranges of one global expert slot space;
+    // perm maps router-order expert ids to slots in that space (NULL means identity).
+    // Each bank may have a different (quantization) type but all share ne0/ne1;
+    // the sum of their ne[2] is the number of slots. The result is [out, k, T],
+    // indexed by the ids pair, and every valid pair is written by exactly one bank.
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_banks(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * const * banks,
+            int                   n_banks,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * perm);
+
+    // Fused gate/up projection over heterogeneous expert banks. gate_banks and
+    // up_banks are contiguous slot spaces each with their own permutation; both
+    // read the same activation b. The result is [2*ff, k, T] with the gate rows first
+    // and the up rows second for each pair, matching the regular gate_up layout.
+    GGML_API struct ggml_tensor * ggml_mul_mat_id_banks_gate_up(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * const * gate_banks,
+            int                   n_gate_banks,
+            struct ggml_tensor  * const * up_banks,
+            int                   n_up_banks,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * perm_gate,
+            struct ggml_tensor  * perm_up);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

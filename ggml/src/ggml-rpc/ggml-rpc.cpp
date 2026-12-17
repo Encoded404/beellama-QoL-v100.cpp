@@ -2217,7 +2217,13 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
 
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     GGML_UNUSED(dev);
-    GGML_UNUSED(op);
+    // The RPC server may be an older peer; the banked/range MoE ops are not part
+    // of the RPC op contract. Reject them here so tiered files use the masked
+    // fallback instead of sending unsupported op ids over the wire.
+    if (op->op == GGML_OP_MUL_MAT_ID_RANGE || op->op == GGML_OP_MUL_MAT_ID_BANKS ||
+            op->op == GGML_OP_MUL_MAT_ID_BANKS_GATE_UP) {
+        return false;
+    }
     //TODO: call the remote backend and cache the results
     return true;
 }

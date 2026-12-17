@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record an exact tiered-vs-baseline MoE benchmark. Run on the target host with
+# Record an exact tiered-vs-baseline MoE benchmark (pp512 + decode). Run on the target host with
 # the final GGUF files; this script makes no claim by itself.
 set -euo pipefail
 
@@ -44,8 +44,8 @@ NGL=()
 
 PPL_TIERED=$("$ROOT"/build/bin/llama-perplexity -m "$MODEL" -f "$TEXT" -c "$CTX" -b "$BATCH" -ub "$UBATCH" -t "$THREADS" "${NGL[@]}" 2>&1 | tee /tmp/moe-tier-ppl-tiered.log | sed -n 's/.*Final estimate: PPL = \([0-9.]*\).*/\1/p' | tail -1)
 PPL_BASE=$("$ROOT"/build/bin/llama-perplexity -m "$BASELINE" -f "$TEXT" -c "$CTX" -b "$BATCH" -ub "$UBATCH" -t "$THREADS" "${NGL[@]}" 2>&1 | tee /tmp/moe-tier-ppl-base.log | sed -n 's/.*Final estimate: PPL = \([0-9.]*\).*/\1/p' | tail -1)
-BENCH_TIERED=$("$ROOT"/build/bin/llama-bench -m "$MODEL" -p 0 -n "$GEN" -t "$THREADS" "${NGL[@]}" 2>&1 | tail -20)
-BENCH_BASE=$("$ROOT"/build/bin/llama-bench -m "$BASELINE" -p 0 -n "$GEN" -t "$THREADS" "${NGL[@]}" 2>&1 | tail -20)
+BENCH_TIERED=$("$ROOT"/build/bin/llama-bench -m "$MODEL" -p 512 -n "$GEN" -r 3 -t "$THREADS" "${NGL[@]}" 2>&1 | tail -20)
+BENCH_BASE=$("$ROOT"/build/bin/llama-bench -m "$BASELINE" -p 512 -n "$GEN" -r 3 -t "$THREADS" "${NGL[@]}" 2>&1 | tail -20)
 GPU=$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null || echo "no nvidia-smi")
 
 cat > "$OUT" <<REPORT
@@ -58,7 +58,7 @@ cat > "$OUT" <<REPORT
 - baseline file: \`$BASELINE\`
 - text: \`$TEXT\`
 - perplexity: \`-c $CTX -b $BATCH -ub $UBATCH -t $THREADS ${NGL[*]:-}\`
-- decode: \`llama-bench -p 0 -n $GEN -t $THREADS ${NGL[*]:-}\`
+- decode/prefill: \`llama-bench -p 512 -n $GEN -r 3 -t $THREADS ${NGL[*]:-}\`
 
 ## Perplexity
 

@@ -109,7 +109,9 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     logits += n_experts * row;
-    weights += n_expert_used * row;
+    if (weights != nullptr) {
+        weights += n_expert_used * row;
+    }
     ids += n_experts * row;
 
     constexpr int experts_per_thread = (n_experts > WARP_SIZE) ? n_experts / WARP_SIZE : 1;
@@ -268,11 +270,13 @@ __global__ void topk_moe_cuda(const float *         logits,
         softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
     }
 
+    if (weights != nullptr) {
 #pragma unroll
-    for (int i = 0; i < experts_per_thread; i++) {
-        const int idx = i * WARP_SIZE + threadIdx.x;
-        if (idx < n_expert_used) {
-            weights[idx] = output_weights[i] * scale_val;
+        for (int i = 0; i < experts_per_thread; i++) {
+            const int idx = i * WARP_SIZE + threadIdx.x;
+            if (idx < n_expert_used) {
+                weights[idx] = output_weights[i] * scale_val;
+            }
         }
     }
 }
@@ -361,14 +365,14 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             bias,
                            const ggml_cuda_topk_moe_args & args) {
     GGML_ASSERT(logits->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights == nullptr || weights->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
 
     const int n_experts = logits->ne[0];
     const int n_rows    = logits->ne[1];
 
     const float * logits_d  = (const float *) logits->data;
-    float *       weights_d = (float *) weights->data;
+    float *       weights_d = weights ? (float *) weights->data : nullptr;
     int32_t *     ids_d     = (int32_t *) ids->data;
     float *       bias_d    = bias ? (float *) bias->data : nullptr;
 
@@ -376,7 +380,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
 
-    const int n_expert_used = weights->ne[1];
+    const int n_expert_used = weights ? (int) weights->ne[1] : (int) ids->ne[0];
 
     const bool with_norm = clamp != nullptr;
 
@@ -411,7 +415,7 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
         return false;
     }
 
-    if (!ggml_is_contiguous(weights) || !ggml_is_contiguous(logits)) {
+    if ((weights && !ggml_is_contiguous(weights)) || !ggml_is_contiguous(logits)) {
         return false;
     }
 

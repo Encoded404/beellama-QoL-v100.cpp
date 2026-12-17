@@ -356,6 +356,48 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+void ggml_cuda_mul_mat_q_bank(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0,
+        const void * y_q8, const int32_t * ids_dst, const int32_t * expert_bounds,
+        ggml_tensor * dst, int64_t n_tokens, int64_t n_expert_used, int64_t ne10_padded, cudaStream_t stream) {
+    GGML_ASSERT(ggml_is_quantized(src0->type));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t ne_get_rows = n_tokens*n_expert_used;
+    // Callers allocate one extra q8_1 row for invalid/unowned pairs; the y
+    // k-block stride must include that scratch column.
+    const int64_t ncols_y = ne_get_rows + 1;
+
+    const size_t ts_src0 = ggml_type_size(src0->type);
+    const size_t ts_dst  = ggml_type_size(dst->type);
+
+    const int64_t s01 = src0->nb[1] / ts_src0;
+    const int64_t s02 = src0->nb[2] / ts_src0;
+    const int64_t s1  = dst->nb[1] / ts_dst;
+    const int64_t s2  = dst->nb[2] / ts_dst;
+    const int64_t s12 = ncols_y * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+
+    int64_t ncols_opt = n_tokens;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
+        ncols_opt = (n_tokens*n_expert_used + ne02 - 1) / ne02;
+    }
+
+    const mmq_args args = {
+        (const char *) src0->data, src0->type, (const int *) y_q8, ids_dst, expert_bounds, (float *) dst->data,
+        nullptr,
+        ne00, ne01, ne_get_rows, s01, ncols_y, s1,
+        ne02, ne02, s02, s12, s2,
+        1, 1, 0, 0, 0,
+        n_tokens, ncols_opt
+    };
+
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, GGML_PREC_Q8);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
 #ifdef GGML_CUDA_FORCE_CUBLAS
     return false;

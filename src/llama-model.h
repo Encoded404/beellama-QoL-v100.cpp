@@ -264,6 +264,7 @@ struct llama_expert_bank {
     std::vector<struct ggml_tensor *> maps;
     std::vector<struct ggml_tensor *> masks;
     std::vector<int64_t> offsets;           // [K+1]
+    bool perm_identity = false;            // no perm, or perm[r] == r
 
     int64_t n_expert() const { return offsets.empty() ? 0 : offsets.back(); }
     bool tiered() const { return tiers.size() > 1 || perm != nullptr; }
